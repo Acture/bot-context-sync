@@ -1,0 +1,173 @@
+{
+	"manifestVersion": 2,
+	"id": "bot-context-sync",
+	"name": "Bot Context Sync",
+	"version": "0.0.1",
+	"description": "Keeps a shared Git repository of bot context in sync across your computers, mounts each bot's role folder, marks every bot folder with the device it runs on, and offers a small MCP server for reading and writing that context.",
+	"license": "MIT",
+	"engines": {
+		"orca": ">=1.4.276"
+	},
+	"execution": "trusted-worker",
+	"pluginApi": 1,
+	"main": "src/worker.ts",
+	"capabilities": [
+		{
+			"kind": "settings:own"
+		},
+		{
+			"kind": "storage:own"
+		},
+		{
+			"kind": "notifications:show"
+		}
+	],
+	"contributes": {
+		"panels": [
+			{
+				"id": "status",
+				"title": "Bot Sync",
+				"icon": "refresh",
+				"entry": "src/panel.tsx",
+				"ui": "components"
+			}
+		],
+		"statusBarItems": [
+			{
+				"id": "sync-status",
+				"text": "Sync",
+				"icon": "refresh",
+				"tone": "neutral",
+				"tooltip": "Bot Context Sync — click to sync now",
+				"command": "botContextSync.syncNow"
+			}
+		],
+		"commands": [
+			{
+				"id": "botContextSync.syncNow",
+				"title": "Bot Context Sync: Sync Now",
+				"when": "global"
+			},
+			{
+				"id": "botContextSync.mountLinks",
+				"title": "Bot Context Sync: Repair Shared Links & .host",
+				"when": "global"
+			},
+			{
+				"id": "botContextSync.pruneLinks",
+				"title": "Bot Context Sync: Remove Stale Shared Links",
+				"when": "global"
+			}
+		],
+		"hooks": [
+			{
+				"event": "agent.launch.before",
+				"onError": "pass"
+			}
+		],
+		"settings": [
+			{
+				"key": "repoUrl",
+				"title": "Shared Git Repository URL",
+				"description": "Private Git repository that holds the shared bot context (for example git@github.com:you/bot-context.git); it may be empty, and its default branch is used. Empty: the origin of an existing clone in the Local Sync Folder is used; with no clone the plugin stays idle and writes nothing.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "repoDir",
+				"title": "Local Sync Folder",
+				"description": "Local clone path for the shared repository (~ expands to home directory).",
+				"type": "string",
+				"default": "~/.orca/shared-sync"
+			},
+			{
+				"key": "hostTag",
+				"title": "Device Tag",
+				"description": "Short name of this computer in the shared repository (lowercase letters, digits and '-'). 'auto' keeps the tag an earlier version recorded in ~/.orca/.host, else uses the hostname.",
+				"type": "string",
+				"default": "auto"
+			},
+			{
+				"key": "hostDescription",
+				"title": "Device Description",
+				"description": "Optional one-line description of this computer, written into each bot's .host file after the device line. Overrides fleet.json in the shared repository.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "devices",
+				"title": "Devices",
+				"description": "Optional ordered, comma-separated list of device tags shown as fixed rows under every role, e.g. 'laptop, desktop'. Add name-suffix aliases with '=': 'laptop=lap|mbp'. Devices that report a manifest are added automatically. Overrides fleet.json in the shared repository.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "roles",
+				"title": "Roles (JSON)",
+				"description": "Optional JSON object mapping a role id (its folder under bots/ in the shared repository) to a label and bot-name keywords, e.g. {\"writer\": {\"label\": \"Writer\", \"keywords\": [\"Writer\", \"Scribe\"]}}. A bot belongs to the first role with a keyword in its name. Empty: every bot is its own role, named after the bot without its @device suffix. Overrides fleet.json in the shared repository.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "intervalSeconds",
+				"title": "Sync Interval (seconds)",
+				"description": "Background Git fetch/rebase/push cadence in seconds (30-3600).",
+				"type": "integer",
+				"minimum": 30,
+				"maximum": 3600,
+				"default": 300
+			},
+			{
+				"key": "pullOnly",
+				"title": "Pull-Only Mode",
+				"description": "Never commit or push from this computer, and write no device manifest.",
+				"type": "boolean",
+				"default": false
+			},
+			{
+				"key": "rootLedgers",
+				"title": "Root Ledger Files Pushed by This Device",
+				"description": "Optional comma-separated root-level file names this computer commits and pushes (each should have a single writer). Empty: none. Overrides fleet.json in the shared repository.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "excludeBots",
+				"title": "Bots Excluded on This Device",
+				"description": "Optional comma-separated bot-name keywords that are never mounted here and never listed in this device's manifest. Overrides fleet.json in the shared repository.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "gitBinary",
+				"title": "Git Binary Override",
+				"description": "Optional explicit path to git executable (auto-detected when empty).",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "sshKeyPath",
+				"title": "SSH Private Key Path",
+				"description": "Optional private key used for the shared repository (~ expands to home). Passed to ssh with -i and IdentitiesOnly=yes; leave empty to use ~/.ssh/config and the ssh agent.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "pruneStaleLinks",
+				"title": "Remove Stale Shared Links on Repair",
+				"description": "When repairing links, also remove shared/shared-fleet junctions that point into the shared repository from folders of bots that no longer exist or no longer match a role. Only links are removed, never real folders.",
+				"type": "boolean",
+				"default": false
+			}
+		],
+		"mcpServers": [
+			{
+				"name": "bot-context-sync",
+				"command": "node",
+				"args": [
+					"./src/mcp-server.mjs"
+				]
+			}
+		]
+	}
+}

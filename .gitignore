@@ -1,0 +1,6 @@
+.orca/
+node_modules/
+.DS_Store
+# Per-host identity files written by the plugin (never commit them)
+.host
+HOST.md
