@@ -2,7 +2,7 @@
 	"manifestVersion": 2,
 	"id": "bot-context-sync",
 	"name": "Bot Context Sync",
-	"version": "0.0.1",
+	"version": "0.0.2",
 	"description": "Keeps a shared Git repository of bot context in sync across your computers, mounts each bot's role folder, marks every bot folder with the device it runs on, and offers a small MCP server for reading and writing that context.",
 	"license": "MIT",
 	"engines": {
