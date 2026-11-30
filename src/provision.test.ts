@@ -128,6 +128,33 @@ test('Add Role refuses existing dirty fleet, staged changes, locks and a concurr
 	} finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
 
+test('Add Role accepts a fleet.json that differs from its CRLF checkout only in line endings', async () => {
+	const { root, checkout, base, git } = await fixture()
+	try {
+		const fleetFile = path.join(checkout, 'fleet.json')
+		await git(['config', 'core.autocrlf', 'true'])
+		fs.rmSync(fleetFile)
+		await git(['checkout', '--', 'fleet.json'])
+		assert.ok(fs.readFileSync(fleetFile, 'utf8').includes('\r\n'))
+		// Same content with LF endings (an editor or formatter): `git status` says modified, `git diff` does not.
+		fs.writeFileSync(fleetFile, base)
+		assert.match(await git(['--no-optional-locks', 'status', '--porcelain=v1', '--', 'fleet.json']), /^ M fleet\.json$/m)
+		assert.equal(await git(['--no-optional-locks', 'diff', '--name-only', '--', 'fleet.json']), '')
+		let local = 0
+		const res = await syncDeclaration({ repoDir: checkout, declaration, call: git, localCommit: () => { local += 1 } })
+		assert.equal(res.published, true)
+		assert.equal(local, 1)
+		assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(fleetFile, 'utf8')).roles), ['legacy', 'analyst'])
+		const head = await git(['rev-parse', 'HEAD'])
+		const changed = (await git(['show', 'HEAD:fleet.json'])).replace('"important":true', '"important":false').replace(/\n/g, '\r\n')
+		assert.equal(JSON.parse(changed).extra.important, false)
+		fs.writeFileSync(fleetFile, changed)
+		await assert.rejects(syncDeclaration({ repoDir: checkout, declaration: { ...declaration, roleId: 'other' }, call: git, localCommit: () => assert.fail('unexpected commit') }), /fleet.json has local changes/)
+		assert.equal(await git(['rev-parse', 'HEAD']), head)
+		assert.equal(fs.readFileSync(fleetFile, 'utf8'), changed)
+	} finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
 test('planning rejects secret-bearing fleet content, case collisions and symlink or junction paths', async () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-provision-paths-'))
 	try {

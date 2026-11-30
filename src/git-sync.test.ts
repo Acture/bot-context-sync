@@ -305,7 +305,12 @@ test('buildGitEnv fills the variables Windows OpenSSH needs without overriding e
 	assert.match(keyed.env.GIT_SSH_COMMAND ?? '', /-i '\/k\/id' -o IdentitiesOnly=yes$/)
 })
 
-test('describeGitError keeps stderr, exit code and timeout', () => {
+test('describeGitError keeps filesystem messages, stderr, exit code and timeout', () => {
+	const rename = Object.assign(new Error("EPERM: operation not permitted, rename 'index.lock' -> 'index'"), { code: 'EPERM', syscall: 'rename' })
+	assert.equal(describeGitError(rename), rename.message)
+	const spawn = Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT', syscall: 'spawn git' })
+	assert.equal(describeGitError(spawn), 'git exited with ENOENT\nspawn git ENOENT')
+
 	const silentSsh = Object.assign(new Error('Command failed: git fetch origin main\nfatal: Could not read from remote repository.'), {
 		code: 128,
 		stderr: 'fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n'

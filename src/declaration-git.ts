@@ -4,6 +4,26 @@ import { FLEET_FILE } from './fleet.ts'
 import { appendFleetRole, assertNoSecret, checkedPath, declarationValue, lstat, planDeclaration, readDeclarationFleet } from './provision.ts'
 import type { Declaration } from './protocol.ts'
 
+const RENAME_RETRY_MS = [10, 20, 40, 80, 160, 320, 640]
+
+/**
+ * Windows refuses to replace a file another process holds without delete sharing (an indexer,
+ * antivirus, or a concurrent git that maps the index) with EPERM/EACCES/EBUSY for a moment. Git
+ * for Windows retries such renames; do the same for about a second before failing.
+ */
+async function renameReplacing(rename: () => void): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			rename()
+			return
+		} catch (err) {
+			const code = (err as { code?: string }).code ?? ''
+			if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code) || attempt >= RENAME_RETRY_MS.length) throw err
+			await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_MS[attempt]))
+		}
+	}
+}
+
 // This action is intentionally separate from regular sync: no auto-staging, rebase,
 // autostash, conflict recovery, or publication of preexisting unpublished commits.
 export async function syncDeclaration(options: {
@@ -27,8 +47,11 @@ export async function syncDeclaration(options: {
 	const oldFleet = readDeclarationFleet(repoDir)
 	const trackedFleet = (await call(['ls-tree', '--name-only', head, '--', FLEET_FILE])).trim() !== ''
 	const baseFleet = trackedFleet ? await call(['show', `${head}:${FLEET_FILE}`]) : null
-	const status = await call(['--no-optional-locks', 'status', '--porcelain=v1', '--ignored', '--untracked-files=all', '--', FLEET_FILE])
-	if (status || oldFleet?.replace(/\r\n/g, '\n') !== baseFleet?.replace(/\r\n/g, '\n')) throw new Error('fleet.json has local changes; commit or reconcile it outside Add Role')
+	// `git diff` compares content after end-of-line conversion; `git status` calls a fleet.json that differs from
+	// its CRLF checkout only in line endings modified (core.autocrlf=true, the Git for Windows default).
+	// Untracked, ignored and deleted files are caught by the content comparison, staged ones below.
+	const diff = await call(['--no-optional-locks', 'diff', '--name-only', '--', FLEET_FILE])
+	if (diff || oldFleet?.replace(/\r\n/g, '\n') !== baseFleet?.replace(/\r\n/g, '\n')) throw new Error('fleet.json has local changes; commit or reconcile it outside Add Role')
 	if (await call(['diff', '--cached', '--name-only'])) throw new Error('The git index has staged changes; leave it clean before adding a role')
 
 	const currentRole = oldFleet ? (JSON.parse(oldFleet) as { roles?: Record<string, unknown> }).roles?.[declaration.roleId] : undefined
@@ -119,15 +142,18 @@ export async function syncDeclaration(options: {
 			// No-clobber atomic install; rename would replace a concurrently created fleet.json.
 			fs.linkSync(installTmp, checkedPath(repoDir, FLEET_FILE, 'file'))
 		} else {
-			if (readDeclarationFleet(repoDir) !== oldFleet) throw new Error('fleet.json changed during Add Role; retry')
 			const nextFile = path.join(stage, 'fleet-next.json')
 			fs.writeFileSync(nextFile, planned.get(FLEET_FILE)!, { flag: 'wx' })
-			fs.renameSync(nextFile, checkedPath(repoDir, FLEET_FILE, 'file'))
+			await renameReplacing(() => {
+				// An editor can change fleet.json while the Windows rename backs off.
+				if (readDeclarationFleet(repoDir) !== oldFleet) throw new Error('fleet.json changed during Add Role; retry')
+				fs.renameSync(nextFile, checkedPath(repoDir, FLEET_FILE, 'file'))
+			})
 		}
 		written.set(FLEET_FILE, planned.get(FLEET_FILE)!)
 		await call(['update-ref', '-m', message, branch, sha, head])
 		try {
-			fs.renameSync(indexLock, index)
+			await renameReplacing(() => fs.renameSync(indexLock, index))
 			locked = false
 		} catch (error) {
 			// Roll the ref back before releasing the lock; no other index writer can have intervened.

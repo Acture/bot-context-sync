@@ -216,7 +216,7 @@ export const GIT_TIMEOUTS = {
 /** Output cap for git commands that list or diff the whole tree; logs can be large. */
 const LARGE_OUTPUT = 256 * 1024 * 1024
 
-type ExecError = Error & { code?: number | string; signal?: string | null; killed?: boolean; stderr?: string; cmd?: string }
+type ExecError = Error & { code?: number | string; signal?: string | null; killed?: boolean; stderr?: string; cmd?: string; syscall?: string }
 
 /** Turn an execFile failure into a one-line-per-fact message that keeps git/ssh stderr verbatim. */
 export function describeGitError(err: unknown, timeoutMs?: number): string {
@@ -230,7 +230,8 @@ export function describeGitError(err: unknown, timeoutMs?: number): string {
 		parts.push(
 			`git was killed${e.signal ? ` (${e.signal})` : ''}${timeoutMs ? ` after the ${Math.round(timeoutMs / 1000)}s timeout` : ''}`
 		)
-	} else if (e.code !== undefined) {
+	} else if (e.code !== undefined && !(e.syscall && !e.syscall.startsWith('spawn'))) {
+		// A Node filesystem error (EPERM from a rename on Windows) is not a git exit; its message names the call.
 		parts.push(`git exited with ${e.code}`)
 	}
 	if (stderr.length > 0) {
