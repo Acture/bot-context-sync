@@ -56,6 +56,7 @@ declare module 'node:fs' {
 	export type Stats = {
 		readonly mtimeMs: number
 		isSymbolicLink(): boolean
+		isFile(): boolean
 		isDirectory(): boolean
 	}
 	export function openSync(p: string, flags: string): number
@@ -70,10 +71,13 @@ declare module 'node:fs' {
 	export function readlinkSync(p: string): string
 	export function symlinkSync(target: string, p: string, type?: symlink.Type): void
 	export function unlinkSync(p: string): void
+	export function linkSync(oldPath: string, newPath: string): void
+	export function copyFileSync(source: string, destination: string): void
 	export function rmSync(p: string, opts?: { recursive?: boolean; force?: boolean }): void
 	export function mkdirSync(p: string, opts?: { recursive?: boolean }): string | undefined
 	export function mkdtempSync(prefix: string): string
 	export function readdirSync(p: string, opts: { withFileTypes: true }): Dirent[]
+	export function readdirSync(p: string): string[]
 	export function readdirSync(p: string): string[]
 	export function renameSync(oldPath: string, newPath: string): void
 	export function rmdirSync(p: string): void
@@ -99,6 +103,14 @@ declare module 'node:child_process' {
 		options: ExecFileOptions,
 		callback: (error: Error | null, stdout: string, stderr: string) => void
 	): ChildProcess
+}
+
+declare module 'node:crypto' {
+	export interface Hash {
+		update(data: string): Hash
+		digest(encoding: 'hex'): string
+	}
+	export function createHash(algorithm: 'sha256'): Hash
 }
 
 declare module 'node:util' {

@@ -61,6 +61,20 @@ const baseSnapshot: SyncSnapshot = {
 }
 
 export default defineCheck({
+	provisioning: {
+		requests: {
+			'sync.status': () => ({
+				...baseSnapshot,
+				repoDir: '/tmp/orca-plugin-check-fixture',
+				addRoleHosts: [{ tag: 'mac', pullOnly: false }, { tag: 'office', pullOnly: true }],
+				roles: [{
+					role: 'analyst', label: 'Analyst', targets: ['mac'],
+					offerCommand: 'orca bot create --offer --name analyst --purpose "Review the analyst role with the owner."',
+					rows: [{ device: 'mac', botName: '', words: ['本机', '待在本机创建'], tone: 'pending', thisDevice: true }]
+				}]
+			})
+		}
+	},
 	healthy: {
 		requests: {
 			'sync.status': () => baseSnapshot

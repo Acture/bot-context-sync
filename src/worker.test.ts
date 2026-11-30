@@ -553,10 +553,16 @@ test('under orca plugin check the worker runs no git and changes no file, even o
 		const worker = await mountWorker({ default: activator, deactivate }, { host })
 		await settleBackground()
 		await worker.request('sync.now')
-		await h.waitForSettled(1)
 		await worker.request('sync.mountLinks')
 		await worker.request('sync.pruneLinks', { dryRun: false })
+		assert.equal((await worker.request('sync.addRole', { roleId: 'writer', label: 'Writer', keywords: ['Writer'], purpose: 'Review.' })).status, 'error')
+		await assert.rejects(worker.request('sync.creationCards', { roleId: 'writer', localOnly: true }))
+		const hook = await worker.hooks.fire('agent.launch.before', { agent: 'codex', workspaceId: null, workspaceKind: null, command: 'codex', env: {} })
+		assert.ok(hook.kind === 'continue' && Object.keys(hook.event.env).length === 0)
 		await settleBackground()
+		assert.equal(host.callsOf('storage.set').length, 0)
+		assert.equal(host.callsOf('notifications.show').length, 0)
+		assert.equal(host.callsOf('statusBar.update').length, 0)
 		const status = await worker.request('sync.status')
 		assert.equal(status.message, PLUGIN_CHECK_MESSAGE)
 		assert.equal(syncCalls, 0)
@@ -570,6 +576,90 @@ test('under orca plugin check the worker runs no git and changes no file, even o
 		}
 		fs.rmSync(h.root, { recursive: true, force: true })
 	}
+})
+
+test('pull marks a missing local role once across reloads; the launch hook mounts a new local bot without Repair', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		const fleetFile = path.join(h.repoDir, 'fleet.json')
+		const fleet = {
+			devices: ['mac', 'ejlo', 'office'],
+			hosts: { office: { pullOnly: true } },
+			roles: {
+				alpha: { label: 'Alpha', keywords: ['Alpha'], purpose: 'Review notes.', desiredOn: ['mac', 'ejlo'] },
+				legacy: { label: 'Legacy', keywords: ['Legacy'] }
+			}
+		}
+		let pulls = 0
+		const activator = createWorkerActivator({
+			...baseDeps(h, async () => {
+				if (!pulls++) fs.writeFileSync(fleetFile, JSON.stringify(fleet))
+				return { ...upToDate('abc1234', h.clock.now), outcome: 'pulled' }
+			}),
+			mcpServerSource: null,
+			orcaCli: async () => assert.fail('sync and launch must not invoke Orca CLI')
+		})
+		const settings = { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', excludeBots: 'Ignored' }
+		const host = mockHost({ settings })
+		const first = await mountWorker({ default: activator, deactivate }, { host })
+		await settleBackground()
+		await first.request('sync.now')
+		await h.waitForSettled(1)
+		const initial = await first.request('sync.status')
+		assert.deepEqual(initial.addRoleHosts, [{ tag: 'mac', pullOnly: false }, { tag: 'ejlo', pullOnly: false }, { tag: 'office', pullOnly: true }])
+		assert.ok(initial.roles?.find((r) => r.role === 'alpha')?.rows.find((r) => r.thisDevice)?.words.includes('待在本机创建'))
+		assert.ok(initial.roles?.find((r) => r.role === 'legacy')?.rows.find((r) => r.thisDevice)?.words.includes('未配置'))
+		assert.equal(host.callsOf('notifications.show').length, 1)
+		await first.deactivate()
+
+		const host2 = mockHost({ settings, storage: host.data().storage as Record<string, never> })
+		const worker = await mountWorker({ default: activator, deactivate }, { host: host2 })
+		await settleBackground()
+		await worker.request('sync.now')
+		await h.waitForSettled(2)
+		assert.equal(host2.callsOf('notifications.show').length, 0)
+		const newLocal = legacyBot(h.root, 'new', 'alpha')
+		const excluded = legacyBot(h.root, 'excluded', 'Ignored Alpha')
+		const remote = legacyBot(h.root, 'remote', 'Alpha@ejlo')
+		const unmanaged = legacyBot(h.root, 'unmanaged', 'Alpha owned')
+		fs.mkdirSync(path.join(unmanaged, 'shared'))
+		fs.writeFileSync(path.join(unmanaged, 'shared', 'keep.md'), 'mine')
+		const hook = async () => worker.hooks.fire('agent.launch.before', { agent: 'codex', workspaceId: null, workspaceKind: null, command: 'codex', env: {} })
+		await hook()
+		const linked = await worker.request('sync.status')
+		assert.ok(linked.mounts.some((m) => m.folder === 'new' && m.healthy))
+		assert.match(linked.mountErrors.join('\n'), /Refusing to replace non-symlink directory/)
+		assert.equal(fs.readFileSync(path.join(unmanaged, 'shared', 'keep.md'), 'utf8'), 'mine')
+		assert.ok(!fs.existsSync(path.join(excluded, '.host')) && !fs.existsSync(path.join(remote, '.host')))
+		const manifest = path.join(h.repoDir, 'hosts', 'mac.json')
+		assert.match(fs.readFileSync(manifest, 'utf8'), /"sharedLinked": true/)
+		const before = [fs.lstatSync(path.join(newLocal, 'shared')).mtimeMs, fs.lstatSync(manifest).mtimeMs]
+		await hook()
+		assert.deepEqual([fs.lstatSync(path.join(newLocal, 'shared')).mtimeMs, fs.lstatSync(manifest).mtimeMs], before)
+		await worker.deactivate()
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+})
+
+test('pull-only links an existing role locally but cannot create a shared role, manifest or declaration', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { alpha: ['Alpha'], beta: ['Beta'] } }))
+		const dir = legacyBot(h.root, 'local', 'Alpha')
+		legacyBot(h.root, 'no-target', 'Beta')
+		const worker = await mountWorker({ default: createWorkerActivator({ ...baseDeps(h, async () => assert.fail('no git expected')), mcpServerSource: null, platform: 'win32' }), deactivate }, {
+			host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', pullOnly: true } })
+		})
+		await settleBackground()
+		assert.ok(fs.existsSync(path.join(dir, 'shared')))
+		assert.ok(fs.lstatSync(path.join(dir, '.host')).isFile())
+		await worker.request('sync.mountLinks')
+		assert.equal((await worker.request('sync.addRole', { roleId: 'new', label: 'New', keywords: ['New'], purpose: 'Read.' })).status, 'error')
+		assert.equal(fs.existsSync(path.join(h.repoDir, 'bots', 'beta')), false)
+		assert.equal(fs.existsSync(path.join(h.repoDir, 'hosts')), false)
+		await worker.deactivate()
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
 })
 
 test('a repository URL with credentials stays out of the snapshot, storage and logs', async () => {

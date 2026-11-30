@@ -153,6 +153,21 @@
 				"default": ""
 			},
 			{
+				"key": "creationRoutes",
+				"title": "Creation Card Routes (local JSON)",
+				"description": "Map host tags to a secretary bot ID or name; paired hosts also need a saved server ID or name. Shared fleet files never supply routes.",
+				"type": "string",
+				"multiline": true,
+				"default": ""
+			},
+			{
+				"key": "creationSender",
+				"title": "Creation Card Sender Terminal",
+				"description": "Optional live term_ handle of your own dedicated local Orca terminal, explicitly authorized to send these handoffs. Never use someone else's pane. Empty disables sending; the manual offer command remains available.",
+				"type": "string",
+				"default": ""
+			},
+			{
 				"key": "pruneStaleLinks",
 				"title": "Remove Stale Shared Links on Repair",
 				"description": "When repairing links, also remove shared/shared-fleet junctions that point into the shared repository from folders of bots that no longer exist or no longer match a role. Only links are removed, never real folders.",

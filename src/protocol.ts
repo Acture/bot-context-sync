@@ -1,6 +1,31 @@
 /** A device tag: lowercase letters, digits and `-` (the `hostTag` setting, or the hostname). */
 export type HostTag = string
 
+export type ProvisionFields = {
+	desiredOn?: HostTag[]
+	purpose?: string
+	watches?: string
+	does?: string
+	reports?: string
+	defaultAgentByHost?: Record<HostTag, string>
+}
+
+export type Declaration = ProvisionFields & {
+	roleId: string
+	label: string
+	keywords: string[]
+	desiredOn: HostTag[]
+	purpose: string
+}
+
+export type TargetHost = { tag: HostTag; pullOnly: boolean }
+export type DeclarationResult = { status: 'synced' | 'local' | 'error'; message: string }
+export type CardResult = {
+	host: HostTag
+	status: 'delivered' | 'present' | 'offline' | 'error' | 'excluded'
+	message: string
+}
+
 export type SyncOutcome =
 	| 'idle'
 	| 'synced'
@@ -48,6 +73,8 @@ export type RoleGroup = {
 	role: string
 	label: string
 	rows: RosterRow[]
+	targets?: HostTag[]
+	offerCommand?: string
 }
 
 export type ThisDevice = {
@@ -82,6 +109,7 @@ export type SyncSnapshot = {
 	roles?: RoleGroup[]
 	/** User-edited `HOST.md` files that were kept instead of migrated. */
 	legacyHostFilesKept?: string[]
+	addRoleHosts?: TargetHost[]
 }
 
 export type MountResult = {
@@ -108,6 +136,8 @@ declare module 'orca' {
 		'sync.status': { input?: Record<string, never>; output: SyncSnapshot }
 		'sync.now': { input?: Record<string, never>; output: SyncSnapshot }
 		'sync.mountLinks': { input?: Record<string, never>; output: MountResult }
+		'sync.addRole': { input: Omit<Declaration, 'desiredOn'> & { desiredOn?: HostTag[] }; output: DeclarationResult }
+		'sync.creationCards': { input: { roleId: string; localOnly: boolean }; output: CardResult[] }
 		'sync.pruneLinks': { input: { dryRun?: boolean } | undefined; output: PruneResult }
 	}
 	interface PluginPanelEvents {

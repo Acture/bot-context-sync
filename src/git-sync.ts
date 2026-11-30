@@ -4,7 +4,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { findSecretKind } from './config.ts'
 import { redactCredentials, sparseExcludeLine, windowsPathProblem } from './paths.ts'
-import type { HostTag, SyncOutcome } from './protocol.ts'
+import { syncDeclaration } from './declaration-git.ts'
+import type { Declaration, HostTag, SyncOutcome } from './protocol.ts'
 
 export type SyncOptions = {
 	repoUrl: string
@@ -18,6 +19,8 @@ export type SyncOptions = {
 	sshKeyPath?: string
 	/** Root-level single-writer ledger files this host may push (the `rootLedgers` setting); none by default. */
 	rootLedgers?: string[]
+	/** An explicit Add Role transaction; never collect ordinary sync paths in this mode. */
+	declaration?: Declaration
 }
 
 export type PushScopeDecision = 'push' | 'unsafe-name' | 'out-of-scope'
@@ -67,6 +70,7 @@ export type SyncResult = {
 	notes?: string[]
 	/** Problems the sync worked around and the user should see: files not pushed, paths skipped. */
 	warnings?: string[]
+	declarationCommitted?: boolean
 }
 
 const activeSyncs = new Map<string, Promise<SyncResult>>()
@@ -750,6 +754,24 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		)
 
 	try {
+		if (options.declaration) {
+			if (options.pullOnly) return result('error', 'Add Role is not available in pull-only mode')
+			let declarationCommitted = false
+			try {
+				const explicitEnv = { ...env }
+				for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete explicitEnv[key]
+				const call = async (args: string[], network = false, index?: string): Promise<string> => (await runGit(
+					gitBinary, ['-C', repoDir, ...args], index ? { ...explicitEnv, GIT_INDEX_FILE: index } : explicitEnv,
+					{ timeout: network ? GIT_TIMEOUTS.network : undefined, maxBuffer: LARGE_OUTPUT }
+				)).stdout
+				const origin = (await call(['config', '--get', 'remote.origin.url'])).trim()
+				if (normalizeRepoUrl(origin) !== normalizeRepoUrl(options.repoUrl)) throw new Error('Shared repository URL and origin differ; check Settings before declaring a role')
+				const declared = await syncDeclaration({ repoDir, declaration: options.declaration, call, localCommit: () => { declarationCommitted = true } })
+				return result(declared.published ? 'pushed' : 'synced', declared.message, await headSha())
+			} catch (err) {
+				return { ...result(isNetworkFailure(err) ? 'offline' : 'error', errorText(err), await headSha()), declarationCommitted }
+			}
+		}
 		// ---- the clone ---------------------------------------------------------------------------
 		const cloneCtx: CloneContext = { repoUrl: options.repoUrl, repoDir, gitBinary, env, platform }
 		let recoveryNote = ''
@@ -1126,6 +1148,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		}
 
 		if (behind > 0 && hasHead) {
+			if (!options.pullOnly && (await git(['log', '--format=%s', `${upstream}..HEAD`])).stdout.split(/\r?\n/).some((subject) => subject.startsWith('fleet: declare '))) {
+				return finish('error', 'A local role declaration and origin diverged. Reconcile the declaration manually before syncing; no rebase or push was attempted.', await headSha())
+			}
 			if (options.pullOnly) {
 				await git(['merge', '--ff-only', '--autostash', upstream])
 				pulledRemote = true
@@ -1289,6 +1314,7 @@ export async function runGitSync(options: SyncOptions): Promise<SyncResult> {
 	const key = path.resolve(options.repoDir)
 	const existing = activeSyncs.get(key)
 	if (existing) {
+		if (options.declaration) return { outcome: 'idle', commitSha: null, message: 'Sync already in progress; retry Add Role after it finishes', conflicts: [], lastSyncAt: Date.now() }
 		return existing
 	}
 	const promise = performGitSync(options).finally(() => {

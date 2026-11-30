@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseConfig, type PluginConfig } from './config.ts'
-import { resolveConfig } from './fleet.ts'
+import { readFleetFile, resolveConfig, targetHosts } from './fleet.ts'
+import { offerCommand, runOrcaCli, sendCreationCards, type OrcaCli } from './cards.ts'
+import { parseDeclaration } from './provision.ts'
 import { listConflictFiles, runGitSync, type SyncOptions, type SyncResult } from './git-sync.ts'
 import {
 	buildRoster,
@@ -25,9 +28,10 @@ import {
 } from './links.ts'
 import { bundledMcpServerPath, stableMcpServerPath, syncMcpServerCopy } from './mcp-copy.ts'
 import { redactCredentials } from './paths.ts'
-import type { HostTag, MountResult, PruneResult, SyncSnapshot } from './protocol.ts'
+import type { CardResult, DeclarationResult, HostTag, MountResult, PruneResult, SyncSnapshot } from './protocol.ts'
 
 const STORAGE_SNAPSHOT_KEY = 'sync.snapshot'
+const STORAGE_PENDING_ROLES = 'sync.notifiedMissingRoles'
 /** `sync.snapshot` is written at most this often, and only when its content changed. */
 export const PERSIST_MIN_INTERVAL_MS = 60_000
 /** A panel opening asks for fresh link state; repeated opens within this window reuse the last scan. */
@@ -46,8 +50,9 @@ export const PLUGIN_CHECK_MESSAGE = 'Inactive under orca plugin check: no git, n
 
 export type WorkerDeps = {
 	runSync?: (options: SyncOptions) => Promise<SyncResult>
+	orcaCli?: OrcaCli
 	mountLinks?: (
-		options: { orcaRoot?: string; repoDir: string; hostTag: HostTag; pruneStale?: boolean } & Omit<OwnershipOptions, 'hostTag'>
+		options: { orcaRoot?: string; repoDir: string; hostTag: HostTag; pruneStale?: boolean; pullOnly?: boolean; platform?: NodeJS.Platform } & Omit<OwnershipOptions, 'hostTag'>
 	) => MountResult
 	pruneLinks?: (options: { orcaRoot?: string; repoDir: string; dryRun?: boolean } & OwnershipOptions) => PruneResult
 	inspectLinks?: (options: { orcaRoot?: string; repoDir: string } & OwnershipOptions) => {
@@ -209,6 +214,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		let snapshot: SyncSnapshot = initialSnapshot(currentConfig, pluginCheck)
 		/** True while git runs on the shared repository; nothing else writes into it meanwhile. */
 		let gitRunning = false
+		let declaring = false
+		let sendingCards = false
 
 		/**
 		 * Whether the plugin may touch git and the filesystem: only once a shared repository is set or
@@ -240,6 +247,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		}
 
 		const notify = (title: string, body: string): void => {
+			if (pluginCheck || disposed) return
 			const key = `${title}\n${body}`
 			if (key === lastNotified) {
 				return
@@ -299,7 +307,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		/** Keep the in-memory snapshot current; tell the panel, status bar and storage only on change. */
 		const publish = (next: SyncSnapshot): void => {
 			snapshot = next
-			if (disposed) {
+			if (disposed || pluginCheck) {
 				return
 			}
 			const panelKey = `${next.running ? 1 : 0}${snapshotContentKey(next)}`
@@ -316,7 +324,9 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		const loadConfig = async (): Promise<PluginConfig> => {
 			try {
 				const raw = await orca.settings.get()
-				currentConfig = resolveConfig(raw as Record<string, unknown>, { orcaRoot, platform, hostname, homeDir })
+				currentConfig = pluginCheck
+					? parseConfig(raw as Record<string, unknown>, platform, hostname, homeDir)
+					: resolveConfig(raw as Record<string, unknown>, { orcaRoot, platform, hostname, homeDir })
 				const adoptedKey = currentConfig.adopted.join(',')
 				if (adoptedKey && !loggedNotes.has(`adopted:${adoptedKey}`)) {
 					loggedNotes.add(`adopted:${adoptedKey}`)
@@ -377,11 +387,11 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			}
 		}
 
-		type LocalState = Pick<SyncSnapshot, 'mounts' | 'mountErrors' | 'roles' | 'thisDevice' | 'legacyHostFilesKept'>
+		type LocalState = Pick<SyncSnapshot, 'mounts' | 'mountErrors' | 'roles' | 'thisDevice' | 'legacyHostFilesKept' | 'addRoleHosts'>
 
 		/**
 		 * One pass over this device's bots. While the plugin is active it writes only what differs:
-		 * `.host` files, generated `HOST.md` removal, and (when `writeManifest`) `hosts/<hostTag>.json`.
+		 * local links and `.host` files, generated `HOST.md` removal, and (when `writeManifest`) the manifest.
 		 * Before a repository is set it only reads; under `orca plugin check` it does nothing.
 		 */
 		const localPass = (cfg: PluginConfig, options: { writeManifest: boolean }): LocalState => {
@@ -391,14 +401,15 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			const active = isActive(cfg)
 			const manifests = manifestReader(cfg.repoDir)
 			const ownership = ownershipFor(cfg, manifests)
-			const hostRes: HostFileSyncResult = active
+			const hostRes: HostFileSyncResult = active && !gitRunning
 				? hostEnsurer({
 						orcaRoot,
 						repoDir: cfg.repoDir,
 						platform,
 						...ownership,
 						hostTag: cfg.hostTag,
-						hostDescription: cfg.hostDescription
+						hostDescription: cfg.hostDescription,
+						autoLink: true
 					})
 				: { written: [], legacyRemoved: [], legacyKept: [], linksRemoved: [], errors: [] }
 			logHostFileChanges(hostRes)
@@ -419,6 +430,28 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					orca.log(`host manifest write failed: ${err instanceof Error ? err.message : String(err)}`)
 				}
 			}
+			const fleet = readFleetFile(cfg.repoDir)
+			const roles = buildRoster({
+				hostTag: cfg.hostTag,
+				devices: cfg.devices,
+				roles: cfg.roles,
+				mounts: linkState.mounts,
+				paired: linkState.paired ?? [],
+				manifests
+			})
+			for (const group of roles) {
+				const def = cfg.roles.find((r) => r.id === group.role)
+				const excluded = makeIsExcluded(cfg.excludeBots)
+				if (excluded(group.role) || excluded(group.label)) {
+					for (const row of group.rows.filter((r) => r.thisDevice && !r.botName)) {
+						row.words = row.words.map((word) => word === '待在本机创建' ? '未配置' : word)
+					}
+				}
+				if (active && def?.purpose && group.targets?.includes(cfg.hostTag) && group.rows.some((r) => r.thisDevice && r.words.includes('待在本机创建'))) {
+					const command = offerCommand(group.role)
+					if (command) group.offerCommand = command
+				}
+			}
 			return {
 				mounts: linkState.mounts,
 				mountErrors: [
@@ -427,14 +460,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					...hostRes.errors,
 					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand; merge it into .host and delete it): ${f}`)
 				],
-				roles: buildRoster({
-					hostTag: cfg.hostTag,
-					devices: cfg.devices,
-					roles: cfg.roles,
-					mounts: linkState.mounts,
-					paired: linkState.paired ?? [],
-					manifests
-				}),
+				roles,
+				addRoleHosts: active && !cfg.pullOnly && !cfg.rolesOverride && !fleet.error ? targetHosts(cfg, fleet.fleet) : [],
 				thisDevice: readThisDevice(orcaRoot, cfg.hostTag),
 				legacyHostFilesKept: hostRes.legacyKept
 			}
@@ -446,7 +473,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		let lastLocalRefreshAt = Number.NEGATIVE_INFINITY
 
 		const refreshLocalState = (force = false): void => {
-			if (disposed || localRefresh) {
+			if (disposed || pluginCheck || declaring || localRefresh) {
 				return
 			}
 			if (!force && now() - lastLocalRefreshAt < LOCAL_REFRESH_MIN_INTERVAL_MS) {
@@ -455,7 +482,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			localRefresh = (async () => {
 				try {
 					await yieldToEventLoop()
-					if (disposed) {
+					if (disposed || declaring) {
 						return
 					}
 					const cfg = currentConfig
@@ -475,6 +502,23 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					localRefresh = null
 				}
 			})()
+		}
+
+		const notifyMissingRoles = async (cfg: PluginConfig, roles: SyncSnapshot['roles']): Promise<void> => {
+			if (!isActive(cfg) || disposed) return
+			const pending = (roles ?? []).filter((r) => r.rows.some((row) => row.thisDevice && row.words.includes('待在本机创建'))).map((r) => r.role).slice(0, 200)
+			const scope = createHash('sha256').update(`${cfg.hostTag}\0${cfg.repoDir}`).digest('hex')
+			const key = `${STORAGE_PENDING_ROLES}:${scope}`
+			try {
+				const stored = await orca.storage.get(key)
+				const already = Array.isArray(stored) ? stored : []
+				if (JSON.stringify(already) === JSON.stringify(pending)) return
+				await orca.storage.set(key, pending)
+				const fresh = pending.filter((id) => !already.includes(id)).length
+				if (fresh) notify('Bot Context Sync: 待在本机创建', `${fresh} new role(s) target this device. Open Bot Sync to review creation offers.`)
+			} catch {
+				// Without durable deduplication, prefer not to repeat notifications.
+			}
 		}
 
 		// ---- background sync: one at a time, triggers coalesce ------------------------------
@@ -562,6 +606,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				syncWarnings: res.warnings ?? [],
 				running: false
 			})
+			if (['pulled', 'pushed', 'synced', 'conflict_recovered'].includes(res.outcome)) await notifyMissingRoles(pulledCfg, local.roles)
 			for (const warning of res.warnings ?? []) {
 				if (!loggedNotes.has(`warning:${warning}`)) {
 					loggedNotes.add(`warning:${warning}`)
@@ -601,7 +646,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		 * Returns whether a new run started (`false` = coalesced into the one in flight).
 		 */
 		const requestSync = (trigger: SyncTrigger): boolean => {
-			if (disposed) {
+			if (disposed || pluginCheck || declaring || sendingCards) {
 				return false
 			}
 			if (syncInFlight) {
@@ -654,9 +699,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		const executeMountLinks = (): MountResult => {
 			const cfg = currentConfig
-			const inactive = inactiveReason(cfg)
+			const inactive = inactiveReason(cfg) ?? (gitRunning || declaring ? 'Sync in progress' : null)
 			if (inactive) {
-				publish({ ...snapshot, message: inactive })
 				return { hostTag: cfg.hostTag, mounted: [], errors: [inactive] }
 			}
 			const ownership = ownershipFor(cfg, manifestReader(cfg.repoDir))
@@ -666,7 +710,9 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				...ownership,
 				hostTag: cfg.hostTag,
 				hostDescription: cfg.hostDescription,
-				pruneStale: cfg.pruneStaleLinks
+				pruneStale: cfg.pruneStaleLinks,
+				pullOnly: cfg.pullOnly,
+				platform
 			})
 			for (const removed of result.pruned ?? []) {
 				orca.log(`removed stale link: ${removed}`)
@@ -693,9 +739,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		const executePruneLinks = (dryRun: boolean): PruneResult => {
 			const cfg = currentConfig
-			const inactive = inactiveReason(cfg)
+			const inactive = inactiveReason(cfg) ?? (gitRunning || declaring ? 'Sync in progress' : null)
 			if (inactive) {
-				publish({ ...snapshot, message: inactive })
 				return { stale: [], removed: [], errors: [inactive], dryRun }
 			}
 			const ownership = ownershipFor(cfg, manifestReader(cfg.repoDir))
@@ -716,10 +761,62 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			return result
 		}
 
+		const addRole = async (input: unknown): Promise<DeclarationResult> => {
+			if (pluginCheck || disposed || declaring || syncInFlight || sendingCards) return { status: 'error', message: 'Add Role is inactive or another operation is in progress' }
+			declaring = true
+			try {
+				const cfg = await loadConfig()
+				const inactive = inactiveReason(cfg)
+				if (inactive || cfg.pullOnly || cfg.rolesOverride || disposed) throw new Error(inactive ?? 'Add Role requires a writable shared repository without a local roles override')
+				const fleet = readFleetFile(cfg.repoDir)
+				if (fleet.error) throw new Error(fleet.error)
+				const declaration = parseDeclaration(input, targetHosts(cfg, fleet.fleet))
+				gitRunning = true
+				const res = await syncRunner({
+					repoDir: cfg.repoDir, repoUrl: cfg.repoUrl, hostTag: cfg.hostTag, gitBinary: cfg.gitBinary,
+					sshKeyPath: cfg.sshKeyPath || undefined, pullOnly: cfg.pullOnly, platform, declaration
+				})
+				gitRunning = false
+				const current = await loadConfig()
+				const status = res.outcome === 'pushed' || res.outcome === 'synced' ? 'synced' : res.declarationCommitted ? 'local' : 'error'
+				const message = status === 'local' ? `Declaration committed locally, not confirmed synced. Retry the unchanged form. ${res.message}` : res.message
+				try {
+					publish({ ...snapshot, ...configFields(current), ...localPass(current, { writeManifest: true }), message, outcome: res.outcome, commitSha: res.commitSha, lastSyncAt: res.lastSyncAt })
+				} catch { /* A failed local refresh does not change Git's result. */ }
+				return { status, message }
+			} catch (err) {
+				return { status: 'error', message: redactCredentials((err as Error).message) }
+			} finally {
+				gitRunning = false
+				declaring = false
+			}
+		}
+
+		const creationCards = async (input: { roleId: string; localOnly: boolean }): Promise<CardResult[]> => {
+			if (pluginCheck || disposed || declaring || sendingCards || !input || typeof input.localOnly !== 'boolean') throw new Error('Creation cards are inactive or another operation is in progress')
+			sendingCards = true
+			try {
+				const cfg = await loadConfig()
+				if (!isActive(cfg) || disposed || gitRunning) throw new Error('Creation cards are inactive or sync is in progress')
+				const role = cfg.roles.find((r) => r.id === input.roleId)
+				if (!role?.desiredOn?.length || (input.localOnly && !role.desiredOn.includes(cfg.hostTag))) throw new Error('Role is not targeted here')
+				const fleet = readFleetFile(cfg.repoDir)
+				if (fleet.error) throw new Error(fleet.error)
+				const ownership = ownershipFor(cfg, manifestReader(cfg.repoDir))
+				const localState = linkInspector({ orcaRoot, repoDir: cfg.repoDir, ...ownership })
+				return await sendCreationCards({
+					cfg, role, hosts: targetHosts(cfg, fleet.fleet), localOnly: input.localOnly,
+					localPresent: localState.mounts.some((m) => m.role === role.id),
+					excluded: (host, name) => makeIsExcluded(host === cfg.hostTag ? cfg.excludeBots : fleet.fleet?.hosts[host]?.excludeBots ?? [])(name),
+					cli: deps.orcaCli ?? runOrcaCli, active: () => !disposed && currentConfig === cfg && !gitRunning
+				})
+			} finally { sendingCards = false }
+		}
+
 		/** What `sync.now` answers right away: the current state, marked running. */
 		const startManualSync = (): { snapshot: SyncSnapshot; started: boolean } => {
 			const started = requestSync('manual')
-			return { snapshot: { ...snapshot, running: true }, started }
+			return { snapshot: { ...snapshot, running: !pluginCheck && (started || !!syncInFlight) }, started }
 		}
 
 		const disposables = [
@@ -730,6 +827,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			}),
 			orca.panels.handle('sync.now', async () => startManualSync().snapshot),
 			orca.panels.handle('sync.mountLinks', async () => executeMountLinks()),
+			orca.panels.handle('sync.addRole', addRole),
+			orca.panels.handle('sync.creationCards', creationCards),
 			orca.panels.handle('sync.pruneLinks', async (input) => executePruneLinks(input?.dryRun === true)),
 			orca.commands.register('botContextSync.syncNow', async () => {
 				const { started } = startManualSync()
@@ -743,9 +842,13 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				const res = executePruneLinks(false)
 				return `removed=${res.removed.length}, errors=${res.errors.length}`
 			}),
-			// Must never wait on git, the network, a scan, or a sync in flight: reads cached config only.
+			// No Git/network or waiting for an in-flight sync. Use cached ownership settings.
 			orca.hooks.on('agent.launch.before', (event, next) => {
+				if (pluginCheck || disposed) return next(event)
 				const cfg = currentConfig
+				if (isActive(cfg) && !gitRunning && !declaring) {
+					try { publish({ ...snapshot, ...localPass(cfg, { writeManifest: true }) }) } catch { /* Pass the launch through. */ }
+				}
 				return next({
 					...event,
 					env: {
@@ -757,6 +860,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				})
 			}),
 			orca.settings.onDidChange(() => {
+				if (pluginCheck) return
 				void (async () => {
 					await loadConfig()
 					if (disposed) {
@@ -775,7 +879,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		void (async () => {
 			try {
-				const saved = (await orca.storage.get(STORAGE_SNAPSHOT_KEY)) as unknown
+				const saved = pluginCheck ? null : (await orca.storage.get(STORAGE_SNAPSHOT_KEY)) as unknown
 				const cfg = await loadConfig()
 				if (disposed) {
 					return

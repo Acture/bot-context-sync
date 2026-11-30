@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { RoleDef } from './config.ts'
+import { windowsPathProblem } from './paths.ts'
 import type { HostTag, MountEntry, MountResult, PruneResult } from './protocol.ts'
 
 /** A bot's role id: a configured role, or (with no roles configured) the bot's own name. */
@@ -33,6 +34,9 @@ export function matchRoleFromName(botName: string, roles: readonly RoleDef[] = [
 		return autoRoleId(botName)
 	}
 	const name = botName.toLowerCase()
+	// Offers use the safe role ID, not arbitrary fleet prose.
+	const explicit = roles.find((role) => role.desiredOn !== undefined && autoRoleId(name) === role.id.toLowerCase())
+	if (explicit) return explicit.id
 	for (const role of roles) {
 		if (role.keywords.some((k) => name.includes(k.toLowerCase()))) {
 			return role.id
@@ -143,10 +147,12 @@ function isLinkPointingTo(linkPath: string, expectedTarget: string): boolean {
 	return actual !== null && samePath(actual, expectedTarget)
 }
 
-function ensureDirLink(linkPath: string, targetPath: string, platform: NodeJS.Platform): void {
+function ensureDirLink(linkPath: string, targetPath: string, platform: NodeJS.Platform, repoDir: string, createTarget: boolean, repair: boolean): void {
 	if (!fs.existsSync(targetPath)) {
+		if (!createTarget) throw new Error(`Shared role directory is missing: ${targetPath}`)
 		fs.mkdirSync(targetPath, { recursive: true })
 	}
+	if (!fs.lstatSync(targetPath).isDirectory()) throw new Error(`Not a real shared directory: ${targetPath}`)
 	if (fs.existsSync(linkPath) || isSymlinkPresent(linkPath)) {
 		const stat = fs.lstatSync(linkPath)
 		if (!stat.isSymbolicLink()) {
@@ -155,6 +161,8 @@ function ensureDirLink(linkPath: string, targetPath: string, platform: NodeJS.Pl
 		if (isLinkPointingTo(linkPath, targetPath)) {
 			return
 		}
+		const actual = readLinkTarget(linkPath)
+		if (!repair || actual === null || !isInside(actual, path.join(repoDir, 'bots'))) throw new Error(`Refusing to replace unmanaged or mismatched link: ${linkPath}`)
 		removeLinkOnly(linkPath)
 	}
 	const linkType: fs.symlink.Type = platform === 'win32' ? 'junction' : 'dir'
@@ -265,10 +273,14 @@ function readTextOrNull(file: string): string | null {
 
 /** Write `text` to `file` only when its content differs. Returns whether it wrote. */
 function writeIfDifferent(file: string, text: string): boolean {
-	if (readTextOrNull(file) === text) {
-		return false
-	}
-	fs.writeFileSync(file, text, 'utf8')
+	if (isSymlinkPresent(file)) {
+		const stat = fs.lstatSync(file)
+		if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Refusing to overwrite unmanaged host file: ${file}`)
+		const previous = readTextOrNull(file)
+		if (previous === text) return false
+		if (!previous || !isGeneratedHostText(previous)) throw new Error(`Refusing to overwrite unmanaged host file: ${file}`)
+		fs.writeFileSync(file, text, 'utf8')
+	} else fs.writeFileSync(file, text, { flag: 'wx' })
 	return true
 }
 
@@ -280,9 +292,7 @@ function writeIfDifferent(file: string, text: string): boolean {
 function ensureHostFile(botDir: string, rootHostPath: string, hostText: string, platform: NodeJS.Platform): boolean {
 	const dst = path.join(botDir, HOST_FILE)
 	if (platform === 'win32') {
-		if (isSymlinkPresent(dst) && fs.lstatSync(dst).isSymbolicLink()) {
-			fs.unlinkSync(dst)
-		}
+		if (isLinkPointingTo(dst, rootHostPath)) return false
 		return writeIfDifferent(dst, hostText)
 	}
 	if (isSymlinkPresent(dst)) {
@@ -293,7 +303,7 @@ function ensureHostFile(botDir: string, rootHostPath: string, hostText: string, 
 		if (isLinkPointingTo(dst, rootHostPath)) {
 			return false
 		}
-		fs.unlinkSync(dst)
+		throw new Error(`Refusing to replace unmanaged host link: ${dst}`)
 	}
 	fs.symlinkSync(rootHostPath, dst, 'file')
 	return true
@@ -339,7 +349,7 @@ type BotDirInfo = {
 /** List every folder under `<orcaRoot>/bots`, resolving its current bot name and role from bot.json. */
 function listBotDirs(orcaRoot: string, roles: readonly RoleDef[] = []): BotDirInfo[] {
 	const botsRoot = path.join(orcaRoot, 'bots')
-	if (!fs.existsSync(botsRoot)) {
+	if (!fs.existsSync(botsRoot) || fs.lstatSync(botsRoot).isSymbolicLink()) {
 		return []
 	}
 	const result: BotDirInfo[] = []
@@ -351,7 +361,9 @@ function listBotDirs(orcaRoot: string, roles: readonly RoleDef[] = []): BotDirIn
 		let botName: string | null = null
 		let id: string | null = null
 		try {
-			const parsed = JSON.parse(fs.readFileSync(path.join(botDir, 'bot.json'), 'utf8')) as { name?: unknown; id?: unknown }
+			const botFile = path.join(botDir, 'bot.json')
+			if (!fs.lstatSync(botFile).isFile()) continue
+			const parsed = JSON.parse(fs.readFileSync(botFile, 'utf8')) as { name?: unknown; id?: unknown }
 			botName = typeof parsed.name === 'string' && parsed.name.trim().length > 0 ? parsed.name : null
 			id = typeof parsed.id === 'string' && parsed.id.length > 0 ? parsed.id : null
 		} catch {
@@ -398,6 +410,7 @@ function removedOnRequest(s: StaleLink): boolean {
  */
 function assertNoSymlinkBetween(repoDir: string, target: string): void {
 	let current = path.resolve(repoDir)
+	if (!isInside(target, current) || fs.lstatSync(current).isSymbolicLink()) throw new Error('Unsafe shared repository path')
 	for (const part of path.relative(current, path.resolve(target)).split(/[\\/]/).filter(Boolean)) {
 		current = path.join(current, part)
 		let isLink = false
@@ -555,7 +568,10 @@ function describeStale(s: StaleLink): string {
 }
 
 function hostFileState(botDir: string): Pick<MountEntry, 'hostMdLinked' | 'hostFileOk' | 'legacyHostFile'> {
-	const hostFileOk = fs.existsSync(path.join(botDir, HOST_FILE))
+	const hostFile = path.join(botDir, HOST_FILE)
+	const hostFileOk = isSymlinkPresent(hostFile) && (fs.lstatSync(hostFile).isFile() || (
+		isLinkPointingTo(hostFile, path.join(botDir, '..', '..', HOST_FILE)) && fs.existsSync(hostFile)
+	))
 	const legacyHostFile = isSymlinkPresent(path.join(botDir, LEGACY_HOST_FILE))
 	return { hostMdLinked: hostFileOk || legacyHostFile, hostFileOk, legacyHostFile }
 }
@@ -603,8 +619,8 @@ export type HostFileSyncResult = {
  * Idempotent background migration, run on worker start and after every sync: make sure
  * `<orcaRoot>/.host` and the `.host` of each of this device's bot folders carry the current text,
  * remove generated legacy `HOST.md` files (a user-edited one is kept and reported), and remove
- * shared-repo links from folders of bots that run on another device or are excluded here. Nothing is
- * written when everything is already right. Never creates `shared` links (that stays a user action).
+ * shared-repo links from foreign/excluded folders in legacy migration mode. With `autoLink`, only
+ * creates missing links for existing local role directories and never changes foreign folders.
  */
 export function ensureHostFiles(
 	options: {
@@ -614,6 +630,8 @@ export function ensureHostFiles(
 		/** The `hostDescription` setting, written into `.host`. */
 		hostDescription?: string
 		platform?: NodeJS.Platform
+		/** Auto-link existing targets without removing links from excluded/paired bot folders. */
+		autoLink?: boolean
 	} & Omit<OwnershipOptions, 'hostTag'>
 ): HostFileSyncResult {
 	const orcaRoot = options.orcaRoot ?? path.join(os.homedir(), '.orca')
@@ -654,6 +672,17 @@ export function ensureHostFiles(
 		} catch (err) {
 			result.errors.push(`${bot.folder}: ${err instanceof Error ? err.message : String(err)}`)
 		}
+		if (options.autoLink && options.repoDir && bot.role && fs.existsSync(path.join(options.repoDir, '.git'))) {
+			try {
+				const roleDir = path.join(options.repoDir, 'bots', bot.role)
+				if (windowsPathProblem(`bots/${bot.role}`)) throw new Error('Role folder name is not cross-platform safe')
+				assertNoSymlinkBetween(options.repoDir, roleDir)
+				ensureDirLink(path.join(bot.botDir, 'shared'), roleDir, platform, options.repoDir, false, false)
+				if (isFleetRole(bot.role, options.roles)) ensureDirLink(path.join(bot.botDir, 'shared-fleet'), path.join(options.repoDir, 'bots'), platform, options.repoDir, false, false)
+			} catch (err) {
+				result.errors.push(`${bot.folder}: ${err instanceof Error ? err.message : String(err)}`)
+			}
+		}
 	}
 
 	try {
@@ -667,7 +696,7 @@ export function ensureHostFiles(
 		result.errors.push(`${orcaRoot}: ${err instanceof Error ? err.message : String(err)}`)
 	}
 
-	if (options.repoDir) {
+	if (options.repoDir && !options.autoLink) {
 		const foreign = findStaleLinks({ ...ownership, orcaRoot, repoDir: options.repoDir }).filter(removedAutomatically)
 		result.linksRemoved = removeLinks(foreign, result.errors)
 	}
@@ -688,6 +717,7 @@ export function mountBotLinks(
 		hostDescription?: string
 		platform?: NodeJS.Platform
 		pruneStale?: boolean
+		pullOnly?: boolean
 	} & Omit<OwnershipOptions, 'hostTag'>
 ): MountResult {
 	const orcaRoot = options.orcaRoot ?? path.join(os.homedir(), '.orca')
@@ -696,7 +726,9 @@ export function mountBotLinks(
 	fs.mkdirSync(orcaRoot, { recursive: true })
 	const rootHostPath = path.join(orcaRoot, HOST_FILE)
 	const hostText = buildHostFileText(options.hostTag, options.hostDescription)
-	writeIfDifferent(rootHostPath, hostText)
+	try { writeIfDifferent(rootHostPath, hostText) } catch (err) {
+		return { hostTag: options.hostTag, mounted: [], errors: [(err as Error).message] }
+	}
 	const legacyRemoved: string[] = []
 
 	const bots = scanBotDirs(orcaRoot, ownership)
@@ -714,9 +746,10 @@ export function mountBotLinks(
 				throw new Error(`shared repository not cloned yet at ${options.repoDir}; run Sync Now first`)
 			}
 			assertNoSymlinkBetween(options.repoDir, roleDir)
-			ensureDirLink(sharedPath, roleDir, platform)
+			if (windowsPathProblem(`bots/${bot.role}`)) throw new Error('Role folder name is not cross-platform safe')
+			ensureDirLink(sharedPath, roleDir, platform, options.repoDir, !options.pullOnly, true)
 			if (isFleetRole(bot.role, options.roles)) {
-				ensureDirLink(path.join(bot.botDir, 'shared-fleet'), path.join(options.repoDir, 'bots'), platform)
+				ensureDirLink(path.join(bot.botDir, 'shared-fleet'), path.join(options.repoDir, 'bots'), platform, options.repoDir, !options.pullOnly, true)
 			}
 			ensureHostFile(bot.botDir, rootHostPath, hostText, platform)
 			const removedLegacy = removeLegacyHostMd(bot.botDir, orcaRoot)

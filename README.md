@@ -19,7 +19,7 @@ It works on macOS, Linux and Windows.
 3. Set **Shared Git Repository URL** (`repoUrl`). Until it is set, the plugin stays idle: it runs no git and writes nothing, no `.host`, links, manifest or MCP copy.
 4. Optionally set **Device Tag** (`hostTag`) to a short name such as `laptop` or `desktop`, and keep it the same on that computer from then on.
 5. Optionally describe your devices and roles once for every computer in `fleet.json` (below). Without roles, each bot is its own role.
-6. Press **Sync Now** in the **Bot Sync** panel, then **Repair Links** to create the `shared` links.
+6. Press **Sync Now** in **Bot Sync**. Existing local bots whose role folders are already present get `shared` and `.host` automatically. For a legacy role with no shared directory yet, use **Repair Links** from a writable device.
 
 Repeat on each computer with the same `repoUrl` and a different `hostTag`.
 
@@ -37,7 +37,8 @@ The **Bot Sync** panel shows this device (read from `~/.orca/.host`), the last s
 | `共享已挂载` / `共享缺失` | the `shared` link is in place / missing |
 | `.host 正常` / `.host 缺失` | the `.host` file is in place / missing |
 | `HOST.md 待迁移` | a hand-edited legacy `HOST.md` is still there (see below) |
-| `未配置` | the device has reported, but has no bot of this role |
+| `待在本机创建` | this role targets the local device, but no matching local bot exists |
+| `未配置` | the device has reported, but no bot is configured for this role |
 | `尚未上报` | the device has not written its manifest yet |
 | `名称后缀指向 …` | the bot's `@device` name suffix names another device than the one listing it |
 
@@ -52,17 +53,28 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
 ```json
 {
   "devices": {
-    "laptop": ["lap", "mbp"],
-    "desktop": ["pc"],
+    "mac": ["mbp"],
+    "amdac": ["pc"],
+    "ejlo": ["backup"],
     "office": []
   },
   "roles": {
     "assistant": { "label": "Assistant", "keywords": ["Assistant"], "fleet": true },
-    "research": { "label": "Research", "keywords": ["Research", "Scholar"] }
+    "research": {
+      "label": "Research",
+      "keywords": ["Research", "Scholar"],
+      "purpose": "Review and summarize research notes.",
+      "watches": "The shared reading list",
+      "does": "Flags new sources by topic",
+      "reports": "A short summary in the owner chat",
+      "desiredOn": ["mac", "amdac", "ejlo"],
+      "defaultAgentByHost": { "mac": "codex", "amdac": "codex", "ejlo": "claude" }
+    }
   },
   "hosts": {
-    "laptop": { "rootLedgers": ["laptop-ledger.md"], "hostDescription": "Laptop, daily work" },
-    "desktop": { "rootLedgers": ["desktop-ledger.md"], "hostDescription": "GPU desktop, always on" },
+    "mac": { "rootLedgers": ["mac-ledger.md"], "hostDescription": "Laptop, daily work" },
+    "amdac": { "hostDescription": "GPU desktop, always on" },
+    "ejlo": { "hostDescription": "Backup desktop" },
     "office": { "pullOnly": true, "excludeBots": ["Local Only"] }
   }
 }
@@ -73,6 +85,25 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
 - `hosts`: per-device values, keyed by device tag: `rootLedgers`, `hostDescription`, `pullOnly`, `excludeBots`.
 
 Plugin settings override `fleet.json`: a setting that is set (non-empty) wins, and `pullOnly` is on when either the setting or the device's entry turns it on. A `fleet.json` that cannot be parsed is ignored and reported under Mount Warnings. The file is read from the local clone, so a change reaches each computer with its next sync.
+
+## Declare a role and request creation offers
+
+1. On a writable device with an initialized shared clone and no local `roles` override, open **Add Role**. Enter a cross-platform ID, a label, one or more keywords, and a one-line purpose. `watches`, `does`, `reports`, and per-device default agent IDs are optional metadata. Hosts from the configured device list, `fleet.json` devices/hosts, and this device are selectable; known pull-only hosts are not selected by default. Set `pullOnly` per device in the shared fleet if other devices should know about it.
+2. **Declare & Sync** writes `fleet.json` and initializes only absent rules, targeted memory, log README and skills README files. It publishes a single scoped commit, not the normal sync batch. Any staged change, dirty `fleet.json`, diverged checkout, existing role ID, or unsafe path stops the operation. Run **Sync Now** first if the clone has no upstream yet. Unrelated unstaged files stay untouched. If transport fails after the local commit, retry the unchanged form; it verifies the existing commit and sends exactly that commit. If the remote changed in the meantime, inspect and reconcile the local declaration manually; regular sync will not automatically rebase a divergent pending declaration.
+3. After a pull, missing targeted local roles show **待在本机创建**, with one aggregate notification for newly missing roles. Notifications are remembered across worker reloads. **Ask local secretary** requests a handoff for this device; **Send to missing targets** checks the reachable bot roster for each target and requests only missing roles. Neither action creates a bot. **Delivered** means the secretary got a handoff, not that a card is already visible or a bot was created. Offline targets can pull later and act locally; configuration/permission errors require attention. When delivery is unconfirmed, check the secretary chat before trying again.
+4. To enable handoffs, configure **Creation Card Sender Terminal** to the live `term_…` handle of your own dedicated local Orca terminal (for example, print `$ORCA_TERMINAL_HANDLE` in that terminal) and **Creation Card Routes** to local settings JSON. This is explicit sender authorization, not a search for a pane to speak as. Use the bot ID from `orca bot list --json`; for a paired Orca server use the saved server selector shown by Orca. For example, from Mac:
+
+   ```json
+   {
+     "mac": { "secretary": "mac-secretary-id" },
+     "amdac": { "server": "amdac-server", "secretary": "amdac-secretary-id" },
+     "ejlo": { "server": "ejlo-server", "secretary": "ejlo-secretary-id" }
+   }
+   ```
+
+   These settings are not shared. Each device omits `server` for its own local route and sets its own sender. No paired-client or SSH route is guessed. If `orca` is not available to the worker or Orca cannot authorize the sender or remote bot, copy the offer command and run it **from the receiving secretary's bot chat**, or ask that secretary to run it. The documented `bot create --offer` command creates nothing until an owner accepts the card. The handoff uses only a strict role ID, device tag, and fixed purpose; free-text fleet metadata is not put into agent prompts. Review the declaration and edit the offer if needed. Orca's offer CLI does not select an agent, so `defaultAgentByHost` is advisory; set the agent in Orca rather than relying on the handoff.
+
+The plugin still uses its existing `trusted-worker` approval (settings, storage and notifications); there are no new host API capabilities or contributed commands. The explicitly clicked handoff uses the official CLI and the configured terminal, subject to Orca's own routing and permissions.
 
 ## Settings
 
@@ -108,7 +139,7 @@ A JSON object. Each key is a role id, which is also its folder name under `bots/
 }
 ```
 
-- A bot belongs to the first role with a keyword in its display name (case-insensitive). Bots that match no role are left alone.
+- A bot named exactly for a provisioned role ID (optionally followed by `@device`) belongs to that role. Otherwise the first keyword match in its display name wins (case-insensitive). Bots that match no role are left alone.
 - `"fleet": true` also links that role's bots to the whole `bots/` folder as `shared-fleet`. Use it for a coordinator that reads every role.
 - The short form `"writer": ["Writer", "Editor"]` is a keyword list with the id as label.
 - Without `roles`, each bot is its own role, named after its display name without a trailing `@device` suffix, so `Writer@laptop` and `Writer@desktop` share the role `Writer`.
@@ -117,7 +148,7 @@ A JSON object. Each key is a role id, which is also its folder name under `bots/
 
 A bot in this Orca belongs to another device when that device's manifest lists the bot's id. Bot ids are unique, so two different bots with the same display name on two computers each stay on their own computer. Manifests written by early versions of the plugin carry no ids; for those, a matching display name places the bot on that device unless its `@device` suffix names this one. Otherwise, a suffix that names a configured device that has not reported yet places the bot there for now (shown `尚未上报`, not linked here). Everything else belongs to this device.
 
-The `shared` link of a bot placed on another device is removed automatically, except when only a display name placed it there; such a link is left in place and listed under Mount Warnings.
+The automatic pass leaves excluded and paired bots untouched. A stale link is listed under Mount Warnings; use the explicit link maintenance commands if it should be removed.
 
 ## What gets pushed
 
@@ -128,7 +159,7 @@ A sync stages files by explicit path, never `git add -A`, and commits only:
 - `hosts/<hostTag>.json` (written only when this device's bots or their link state change)
 - the files listed in `rootLedgers`
 
-Everything else (rules, skills, other devices' files) is pulled but never pushed automatically; commit those by hand.
+Everything else (rules, skills, other devices' files) is pulled but never pushed by a regular sync. **Add Role** is the only one-shot exception for its explicit declaration and newly initialized skeleton files.
 
 **Secret check.** Before committing, the added lines are checked for GitHub tokens (`ghp_…`, `github_pat_…`), `sk-…` API keys (long, random-looking), Slack tokens (`xox…-`), private key blocks and `orca://pair?` links. A file with a match is held back: the sync names the file and line, commits the other files, and keeps pulling. Remove the match and the next sync commits the file. Other token formats are not detected.
 
@@ -169,7 +200,7 @@ Earlier versions wrote a visible `HOST.md`. It is removed when it is generated t
 
 ## Stale links
 
-**Remove Stale Shared Links** (or `pruneStaleLinks` during repair) removes `shared` and `shared-fleet` links that point into the repository from folders of bots that were removed or no longer match a role. Links in folders of bots that run on another device, or are excluded, are removed automatically. Only links are removed; real folders are never touched.
+**Remove Stale Shared Links** (or `pruneStaleLinks` during repair) removes `shared` and `shared-fleet` links that point into the repository from folders of bots that were removed or no longer match a role. Explicit repair can replace a wrong link already managed by this repository; mismatched or unmanaged paths are only reported by automatic linking. Only recognized links are removed during explicit maintenance; real folders are never touched.
 
 ## Troubleshooting
 

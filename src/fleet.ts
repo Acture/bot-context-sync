@@ -11,7 +11,7 @@ import {
 	type RoleDef
 } from './config.ts'
 import { HOST_FILE, LEGACY_HOST_FILE, parseHostTagFromText } from './links.ts'
-import type { HostTag } from './protocol.ts'
+import type { HostTag, TargetHost } from './protocol.ts'
 
 /** Per-device entry of `fleet.json`, keyed by device tag. */
 export type FleetHost = {
@@ -70,7 +70,7 @@ export function parseFleet(text: string): { fleet: FleetFile | null; error: stri
 		if (parsed.error) return { fleet: null, error: `${FLEET_FILE}: ${parsed.error}` }
 		roles = parsed.roles
 	}
-	const hosts: Record<HostTag, FleetHost> = {}
+	const hosts: Record<HostTag, FleetHost> = Object.create(null)
 	if (obj.hosts && typeof obj.hosts === 'object' && !Array.isArray(obj.hosts)) {
 		for (const [tag, value] of Object.entries(obj.hosts as Record<string, unknown>)) {
 			if (!value || typeof value !== 'object') continue
@@ -90,14 +90,21 @@ export function parseFleet(text: string): { fleet: FleetFile | null; error: stri
 export function readFleetFile(repoDir: string): { fleet: FleetFile | null; error: string | null } {
 	let text: string
 	try {
-		text = fs.readFileSync(path.join(repoDir, FLEET_FILE), 'utf8')
-	} catch {
-		return { fleet: null, error: null }
+		const file = path.join(repoDir, FLEET_FILE)
+		if (!fs.lstatSync(file).isFile()) return { fleet: null, error: `${FLEET_FILE} must be a regular file` }
+		text = fs.readFileSync(file, 'utf8')
+	} catch (err) {
+		return { fleet: null, error: (err as { code?: string }).code === 'ENOENT' ? null : `Cannot read ${FLEET_FILE}` }
 	}
 	return parseFleet(text)
 }
 
 /** `url` of `[remote "origin"]` in `<repoDir>/.git/config`, read from the file (no git, no network). */
+export function targetHosts(cfg: PluginConfig, fleet: FleetFile | null): TargetHost[] {
+	const known = [...new Set([...cfg.devices.order, ...(fleet?.devices.order ?? []), ...Object.keys(fleet?.hosts ?? {}), cfg.hostTag])]
+	return known.map((tag) => ({ tag, pullOnly: tag === cfg.hostTag ? cfg.pullOnly : fleet?.hosts[tag]?.pullOnly === true }))
+}
+
 export function readCloneOrigin(repoDir: string): string | null {
 	let text: string
 	try {

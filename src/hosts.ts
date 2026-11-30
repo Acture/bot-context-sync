@@ -375,21 +375,24 @@ export function buildRoster(
 	}
 	return roles.map((role) => {
 		const rows = byRole.get(role) ?? []
-		for (const device of devices) {
+		const def = roleDefs.find((r) => r.id === role)
+		for (const device of [...new Set([...devices, ...(def?.desiredOn ?? [])])]) {
 			if (rows.some((r) => r.device === device)) continue
 			const reported = device === options.hostTag || options.manifests[device] !== undefined
 			rows.push({
 				device,
 				botName: '',
 				thisDevice: device === options.hostTag,
-				words: [...(device === options.hostTag ? ['本机'] : []), reported ? '未配置' : '尚未上报'],
+				words: [...(device === options.hostTag ? ['本机'] : []), device === options.hostTag && def?.desiredOn?.includes(device)
+					? '待在本机创建' : reported ? '未配置' : '尚未上报'],
 				tone: 'pending',
 				reportedAt: null
 			})
 		}
 		return {
 			role,
-			label: roleDefs.find((r) => r.id === role)?.label ?? role,
+			label: def?.label ?? role,
+			...(def?.desiredOn ? { targets: def.desiredOn } : {}),
 			rows: rows.sort((a, b) => rank(a.device) - rank(b.device) || a.device.localeCompare(b.device) || a.botName.localeCompare(b.botName))
 		}
 	})

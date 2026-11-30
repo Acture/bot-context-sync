@@ -1,13 +1,14 @@
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as fs from 'node:fs'
-import type { HostTag } from './protocol.ts'
+import type { HostTag, ProvisionFields } from './protocol.ts'
+import { windowsNameProblem } from './paths.ts'
 
 /**
  * One persona/role: the folder `bots/<id>` in the shared repo, a label, and name keywords. With
  * `fleet`, its bots also get a `shared-fleet` link to the whole `bots/` folder (e.g. a coordinator).
  */
-export type RoleDef = { id: string; label: string; keywords: string[]; fleet?: boolean }
+export type RoleDef = { id: string; label: string; keywords: string[]; fleet?: boolean } & ProvisionFields
 
 /** Devices shown as fixed rows, in order, and suffix aliases (`@alias` in a bot name → device). */
 export type DeviceConfig = { order: HostTag[]; aliases: Record<string, HostTag> }
@@ -24,6 +25,9 @@ export type PluginConfig = {
 	roles: RoleDef[]
 	/** Why the `roles` setting was ignored, when it could not be parsed. */
 	rolesError: string | null
+	rolesOverride: boolean
+	creationRoutes: string
+	creationSender: string
 	intervalSeconds: number
 	pullOnly: boolean
 	gitBinary: string
@@ -110,6 +114,44 @@ export function parseDevices(raw: unknown): DeviceConfig {
 }
 
 const ROLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const HOST_TAG = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/
+
+export function roleIdProblem(id: string): string | null {
+	return !ROLE_ID.test(id) || /^\d+$/.test(id)
+		? 'use letters, digits, dot, underscore or hyphen (not an all-numeric ID)'
+		: windowsNameProblem(id)
+}
+
+export function parseProvisionFields(obj: Record<string, unknown>): ProvisionFields {
+	const fields: ProvisionFields = {}
+	for (const key of ['purpose', 'watches', 'does', 'reports'] as const) {
+		const value = obj[key]
+		if (value === undefined) continue
+		const max = key === 'purpose' ? 240 : 400
+		if (typeof value !== 'string' || !value.trim() || value.length > max || /[\x00-\x1f\x7f]/.test(value)) {
+			throw new Error(`${key} must be one line (1–${max} characters)`)
+		}
+		fields[key] = value.trim()
+	}
+	if (obj.desiredOn !== undefined) {
+		if (!Array.isArray(obj.desiredOn) || obj.desiredOn.length > 32 || obj.desiredOn.some((tag) => typeof tag !== 'string' || !HOST_TAG.test(tag))) {
+			throw new Error('desiredOn must be a list of at most 32 host tags')
+		}
+		fields.desiredOn = [...new Set(obj.desiredOn as string[])]
+	}
+	if (obj.defaultAgentByHost !== undefined) {
+		const value = obj.defaultAgentByHost
+		if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 32) {
+			throw new Error('defaultAgentByHost must map host tags to agent IDs')
+		}
+		const entries = Object.entries(value)
+		if (entries.some(([tag, agent]) => !HOST_TAG.test(tag) || typeof agent !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(agent))) {
+			throw new Error('Invalid host or agent ID in defaultAgentByHost')
+		}
+		fields.defaultAgentByHost = Object.fromEntries(entries)
+	}
+	return fields
+}
 
 /**
  * Parse `roles`: JSON mapping a role id (folder name under `bots/` in the shared repo) to
@@ -140,7 +182,14 @@ export function parseRoles(raw: unknown): { roles: RoleDef[]; error: string | nu
 			? obj.keywords.filter((k): k is string => typeof k === 'string' && k.trim().length > 0).map((k) => k.trim())
 			: []
 		const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : id
-		roles.push({ id, label, keywords: keywords.length > 0 ? keywords : [id], ...(obj.fleet === true ? { fleet: true } : {}) })
+		try {
+			const provision = parseProvisionFields(obj)
+			const problem = Object.keys(provision).length ? roleIdProblem(id) : null
+			if (problem) throw new Error(problem)
+			roles.push({ id, label, keywords: keywords.length > 0 ? keywords : [id], ...(obj.fleet === true ? { fleet: true } : {}), ...provision })
+		} catch (err) {
+			return { roles: [], error: `role "${id}": ${(err as Error).message}` }
+		}
 	}
 	return { roles, error: null }
 }
@@ -232,6 +281,9 @@ export function parseConfig(
 		devices: parseDevices(raw.devices),
 		roles,
 		rolesError: error,
+		rolesOverride: str(raw.roles).trim() !== '',
+		creationRoutes: str(raw.creationRoutes),
+		creationSender: str(raw.creationSender).trim(),
 		intervalSeconds: Math.min(3600, Math.max(30, rawInterval)),
 		pullOnly: raw.pullOnly === true,
 		gitBinary: resolveGitBinary(str(raw.gitBinary), platform, homeDir),

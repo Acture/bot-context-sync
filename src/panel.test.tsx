@@ -117,3 +117,42 @@ test('renders sync status, conflicts, and triggers sync.now cleanly', async () =
 	assert.deepEqual(view.refusals, [])
 	await view.unmount()
 })
+
+test('Add Role defaults to writable devices and sends nothing until the explicit handoff button', async () => {
+	const state: SyncSnapshot = {
+		hostTag: 'mac', repoDir: '/fixture', pullOnly: false, intervalSeconds: 300, outcome: 'synced', lastSyncAt: null,
+		commitSha: null, message: 'Ready', conflicts: [], mounts: [], mountErrors: [], running: false,
+		addRoleHosts: [{ tag: 'mac', pullOnly: false }, { tag: 'amdac', pullOnly: false }, { tag: 'office', pullOnly: true }]
+	}
+	let sent = 0
+	const view = await mount(panel, { host: mockHost({ requests: {
+		'sync.status': () => state,
+		'sync.addRole': (input) => {
+			assert.deepEqual(input, { roleId: 'analyst', label: 'Analyst', keywords: ['Analyst', 'Reviewer'], purpose: 'Read reports.', desiredOn: ['mac', 'amdac'], defaultAgentByHost: { mac: 'codex' } })
+			return { status: 'synced', message: 'Declared; no bot was created.' }
+		},
+		'sync.creationCards': (input) => {
+			sent += 1
+			assert.deepEqual(input, { roleId: 'analyst', localOnly: false })
+			return [{ host: 'mac', status: 'delivered', message: 'Handoff only.' }]
+		}
+	} }) })
+	await view.press({ text: 'Add Role' })
+	assert.equal(view.valueOf({ label: 'office (pull-only)' }), false)
+	assert.equal(view.valueOf({ label: 'amdac' }), true)
+	await view.type({ label: 'Role ID' }, 'analyst')
+	await view.type({ label: 'Label' }, 'Analyst')
+	await view.type({ label: 'Keywords (comma-separated)' }, 'Analyst, Reviewer')
+	await view.type({ label: 'Purpose (one line)' }, 'Read reports.')
+	await view.type({ label: 'mac default agent (optional)' }, 'codex')
+	await view.press({ text: 'Declare & Sync' })
+	assert.ok(view.find({ text: 'Declared; no bot was created.' }))
+	assert.equal(sent, 0)
+	await view.press({ text: 'Send to missing targets' })
+	assert.equal(sent, 1)
+	assert.ok(view.find({ label: 'mac · delivered' }))
+	assert.deepEqual(view.errors, [])
+	assert.deepEqual(view.warnings, [])
+	assert.deepEqual(view.refusals, [])
+	await view.unmount()
+})

@@ -3,9 +3,11 @@ import {
 	Badge,
 	Button,
 	Card,
+	Checkbox,
 	Code,
 	EmptyState,
 	Heading,
+	Input,
 	List,
 	ListItem,
 	plugin,
@@ -16,14 +18,101 @@ import {
 	Stack,
 	Switch,
 	Text,
+	Textarea,
 	type PanelContext
 } from 'orca'
-import type { RoleGroup, RosterRow, SyncOutcome, SyncSnapshot } from './protocol.ts'
+import type { CardResult, DeclarationResult, RoleGroup, RosterRow, SyncOutcome, SyncSnapshot, TargetHost } from './protocol.ts'
 
 const snapshot = atom<SyncSnapshot | null>('snapshot', null)
 const busy = atom('busy', false)
 const actionError = atom<string | null>('actionError', null)
 const showFolders = atom('showFolders', false)
+const addOpen = atom('addRole.open', false)
+const addResult = atom<DeclarationResult | null>('addRole.result', null)
+const cardResults = atom<{ roleId: string; results: CardResult[] } | null>('creationCards.results', null)
+const fields = [
+	{ key: 'roleId', label: 'Role ID', maxLength: 64 },
+	{ key: 'label', label: 'Label', maxLength: 120 },
+	{ key: 'keywords', label: 'Keywords (comma-separated)', maxLength: 800 },
+	{ key: 'purpose', label: 'Purpose (one line)', maxLength: 240 },
+	{ key: 'watches', label: 'Watches (optional)', maxLength: 400 },
+	{ key: 'does', label: 'Does (optional)', maxLength: 400 },
+	{ key: 'reports', label: 'Reports (optional)', maxLength: 400 }
+] as const
+const emptyRole = { roleId: '', label: '', keywords: '', purpose: '', watches: '', does: '', reports: '' }
+const draft = atom('addRole.draft', emptyRole)
+const targets = atom<string[]>('addRole.targets', [])
+const agents = atom<Record<string, string>>('addRole.agents', {})
+
+function showAddRole(hosts: TargetHost[]): void {
+	set(draft, emptyRole)
+	set(agents, {})
+	set(targets, hosts.filter((h) => !h.pullOnly).map((h) => h.tag))
+	set(addResult, null)
+	set(addOpen, true)
+}
+
+async function submitRole(): Promise<void> {
+	const { roleId, label, keywords, purpose, watches, does, reports } = read(draft)
+	const desiredOn = read(targets)
+	const defaultAgentByHost = Object.fromEntries(Object.entries(read(agents)).filter(([tag, agent]) => desiredOn.includes(tag) && agent.trim()).map(([tag, agent]) => [tag, agent.trim()]))
+	set(busy, true)
+	set(actionError, null)
+	try {
+		const result = await plugin.request('sync.addRole', {
+			roleId: roleId.trim(), label, keywords: keywords.split(/[,，]/).map((k) => k.trim()).filter(Boolean), purpose, desiredOn,
+			...(watches.trim() ? { watches } : {}), ...(does.trim() ? { does } : {}), ...(reports.trim() ? { reports } : {}),
+			...(Object.keys(defaultAgentByHost).length ? { defaultAgentByHost } : {})
+		}, { timeoutMs: 120_000 })
+		set(addResult, result)
+	} catch (err) {
+		set(actionError, err instanceof Error ? err.message : String(err))
+	} finally { set(busy, false) }
+}
+
+async function requestCards(roleId: string, localOnly: boolean): Promise<void> {
+	set(busy, true)
+	set(actionError, null)
+	set(cardResults, null)
+	try {
+		const results = await plugin.request('sync.creationCards', { roleId, localOnly }, { timeoutMs: 60_000 })
+		set(cardResults, { roleId, results })
+	} catch (err) {
+		set(actionError, err instanceof Error ? err.message : String(err))
+	} finally { set(busy, false) }
+}
+
+function AddRole({ hosts, disabled }: { hosts: TargetHost[]; disabled: boolean }) {
+	const form = read(draft)
+	const chosen = read(targets)
+	const byHost = read(agents)
+	const result = read(addResult)
+	const synced = result?.status === 'synced'
+	return (
+		<Card title="Add Role" description="Declare shared context and target devices. This does not create bots or send offers.">
+			<Stack gap="sm">
+				{fields.map(({ key, label, maxLength }) => (
+					<Input key={key} label={label} maxLength={maxLength} disabled={disabled || synced} value={form[key]} onChange={(value) => set(draft, { ...read(draft), [key]: value })} />
+				))}
+				<Text weight="semibold">Desired devices</Text>
+				{hosts.map(({ tag, pullOnly }) => (
+					<Stack key={tag} gap="xs">
+						<Checkbox label={pullOnly ? `${tag} (pull-only)` : tag} checked={chosen.includes(tag)} disabled={disabled || synced}
+							onChange={(checked) => set(targets, checked ? [...read(targets), tag] : read(targets).filter((t) => t !== tag))} />
+						{chosen.includes(tag) ? <Input label={`${tag} default agent (optional)`} maxLength={64} value={byHost[tag] ?? ''} disabled={disabled || synced}
+							onChange={(value) => set(agents, { ...read(agents), [tag]: value })} /> : null}
+					</Stack>
+				))}
+				{result ? <Text tone={synced ? 'success' : result.status === 'local' ? 'warning' : 'danger'}>{result.message}</Text> : null}
+				<Row gap="xs" wrap>
+					{!synced ? <Button disabled={disabled} onPress={submitRole}>{result?.status === 'local' ? 'Retry unchanged declaration' : 'Declare & Sync'}</Button> : null}
+					{synced && chosen.length ? <Button disabled={disabled} onPress={() => requestCards(form.roleId.trim(), false)}>Send to missing targets</Button> : null}
+					<Button variant="outline" disabled={disabled} onPress={() => set(addOpen, false)}>{synced ? 'Close' : 'Cancel'}</Button>
+				</Row>
+			</Stack>
+		</Card>
+	)
+}
 
 /** Roles from an older worker that sends no `roles` field: this device's mounts only. */
 function fallbackRoles(state: SyncSnapshot): RoleGroup[] {
@@ -127,6 +216,8 @@ export default function Panel() {
 	const isBusy = read(busy)
 	const errText = read(actionError)
 	const withFolders = read(showFolders)
+	const showingAdd = read(addOpen)
+	const deliveries = read(cardResults)
 
 	if (!state) {
 		return (
@@ -157,7 +248,8 @@ export default function Panel() {
 				{device.source === 'settings' ? ' — .host not readable, using settings' : ''}
 			</Text>
 
-			<Row gap="xs">
+			<Row gap="xs" wrap>
+				{state.addRoleHosts?.length && !showingAdd ? <Button icon="add" disabled={isBusy || state.running} onPress={() => showAddRole(state.addRoleHosts!)}>Add Role</Button> : null}
 				<Button disabled={isBusy || state.running} onPress={handleSyncNow}>
 					Sync Now
 				</Button>
@@ -170,6 +262,12 @@ export default function Panel() {
 			</Row>
 
 			{errText ? <Text tone="danger">{errText}</Text> : null}
+			{showingAdd && state.addRoleHosts?.length ? <AddRole hosts={state.addRoleHosts} disabled={isBusy || state.running} /> : null}
+			{deliveries ? <Card title={`Creation handoffs: ${deliveries.roleId}`} description="Delivered means the handoff reached a secretary, not that a bot exists.">
+				<List label="Dispatch results">
+					{deliveries.results.map((r) => <ListItem key={r.host} title={`${r.host} · ${r.status}`} description={r.message} />)}
+				</List>
+			</Card> : null}
 
 			<Card title="Repository Status" description={state.message}>
 				<Stack gap="xs">
@@ -261,6 +359,13 @@ export default function Panel() {
 								/>
 							))}
 						</List>
+						{group.targets?.length ? <Stack gap="xs">
+							<Row gap="xs" wrap>
+								{group.offerCommand ? <Button variant="outline" disabled={isBusy || state.running} onPress={() => requestCards(group.role, true)}>Ask local secretary</Button> : null}
+								<Button variant="outline" disabled={isBusy || state.running} onPress={() => requestCards(group.role, false)}>Send to missing targets</Button>
+							</Row>
+							{group.offerCommand ? <Textarea label="Copy this command into your local secretary chat" value={group.offerCommand} rows={2} /> : null}
+						</Stack> : null}
 					</Card>
 				))
 			)}
