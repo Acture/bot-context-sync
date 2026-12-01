@@ -67,6 +67,22 @@ export function offerBody(roleId: string, host: string): string {
 	].join('\n')
 }
 
+type Secretary = { id: string; name: string }
+
+/** The one unpaused bot the route names among `bots` (already scoped to the route's server). */
+function findSecretary(bots: readonly Record<string, unknown>[], route: Route): Secretary {
+	const secretary = bots.filter((b) => b.id === route.secretary || (typeof b.name === 'string' && b.name.toLowerCase() === route.secretary.toLowerCase()))
+	if (secretary.length !== 1 || secretary[0].paused === true) throw new CliError('secretary_missing_ambiguous_or_paused')
+	const id = secretary[0].id
+	if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) throw new CliError('invalid_secretary_id')
+	return { id, name: typeof secretary[0].name === 'string' && secretary[0].name.trim() ? secretary[0].name.trim() : id }
+}
+
+function assertDelivered(receipt: Record<string, unknown>): void {
+	if (Array.isArray(receipt.warnings) && receipt.warnings.length) throw new CliError('delivery_warning_check_secretary')
+	if (typeof record(receipt.message).id !== 'string') throw new CliError('delivery_unconfirmed_check_secretary')
+}
+
 function failed(host: string, err: unknown, sending: boolean): CardResult {
 	const code = err instanceof CliError ? err.code : 'invalid_cli_response'
 	const offline = ['runtime_unavailable', 'remote_runtime_unavailable', 'runtime_timeout', 'timeout', 'runtime_environment_asleep', 'ECONNREFUSED'].includes(code)
@@ -88,10 +104,12 @@ export async function sendCreationCards(options: {
 	excluded: (host: string, name: string) => boolean
 	cli: OrcaCli
 	active: () => boolean
+	/** Leave this device out: Deploy on the role card proposes its bot. */
+	skipLocal?: boolean
 }): Promise<CardResult[]> {
 	const { cfg, role, localOnly, cli, active } = options
 	if (!offerCommand(role.id) || !role.purpose) throw new Error('The role needs a safe ID and a purpose before requesting cards')
-	const targets = (role.desiredOn ?? []).filter((tag) => !localOnly || tag === cfg.hostTag)
+	const targets = (role.desiredOn ?? []).filter((tag) => (!localOnly || tag === cfg.hostTag) && !(options.skipLocal && tag === cfg.hostTag))
 	let lookup: Promise<Record<string, unknown>> | undefined
 	return Promise.all(targets.map(async (host): Promise<CardResult> => {
 		if (!options.hosts.some((h) => h.tag === host)) return { host, status: 'error', message: 'Unknown host; no message sent.' }
@@ -117,10 +135,7 @@ export async function sendCreationCards(options: {
 			if (bots.some((b) => typeof b.name === 'string' && matchRoleFromName(b.name, cfg.roles) === role.id)) {
 				return { host, status: 'present', message: 'A role bot already exists.' }
 			}
-			const secretary = bots.filter((b) => b.id === route.secretary || (typeof b.name === 'string' && b.name.toLowerCase() === route.secretary.toLowerCase()))
-			if (secretary.length !== 1 || secretary[0].paused === true) throw new CliError('secretary_missing_ambiguous_or_paused')
-			const id = secretary[0].id
-			if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) throw new CliError('invalid_secretary_id')
+			const { id } = findSecretary(bots, route)
 			if (!active()) throw new CliError('dispatch_cancelled')
 			sending = true
 			const receipt = record(await cli([
@@ -128,11 +143,59 @@ export async function sendCreationCards(options: {
 				'--from', cfg.creationSender, '--to', `bot:${id}`, '--chat', 'new', '--type', 'handoff',
 				'--subject', 'Bot Context Sync: review a creation offer', '--body', offerBody(role.id, host), '--full'
 			]))
-			if (Array.isArray(receipt.warnings) && receipt.warnings.length) throw new CliError('delivery_warning_check_secretary')
-			if (typeof record(receipt.message).id !== 'string') throw new CliError('delivery_unconfirmed_check_secretary')
+			assertDelivered(receipt)
 			return { host, status: 'delivered', message: 'Handoff delivered. This does not create a bot.' }
 		} catch (err) {
 			return failed(host, err, sending)
 		}
 	}))
+}
+
+export type DeployHandoff = {
+	status: 'delivered' | 'exists' | 'unrouted' | 'offline' | 'error'
+	message: string
+	/** Display name of the secretary that got the command. */
+	to?: string
+}
+
+/**
+ * Hand this device's secretary (its Creation Card Routes entry) the fixed command that proposes a
+ * deployed role bot (see deploy.ts), from the configured sender terminal. Without a route or sender
+ * the result is `unrouted`: the owner runs the command from a bot's chat instead. A bot that already
+ * has the proposed name is reported (`exists`), as Orca would refuse the card.
+ */
+export async function sendDeployHandoff(options: {
+	cfg: PluginConfig
+	name: string
+	body: string
+	cli: OrcaCli
+	active: () => boolean
+}): Promise<DeployHandoff> {
+	const { cfg, cli, active } = options
+	let sending = false
+	try {
+		const route = routeFor(cfg, cfg.hostTag)
+		if (!route) return { status: 'unrouted', message: 'No secretary for this device is set in Creation Card Routes.' }
+		if (!SENDER.test(cfg.creationSender)) return { status: 'unrouted', message: 'No Creation Card Sender Terminal is set.' }
+		if (!active()) throw new CliError('dispatch_cancelled')
+		const roster = record(await cli(['bot', 'list']))
+		if (!Array.isArray(roster.bots)) throw new CliError('invalid_bot_roster')
+		const bots = roster.bots.map(record).filter((b) => b.server == null)
+		const wanted = options.name.trim().toLowerCase()
+		if (bots.some((b) => typeof b.name === 'string' && b.name.trim().toLowerCase() === wanted)) {
+			return { status: 'exists', message: `Orca already has a bot named ${options.name}; no card was requested. Rename or remove that bot first.` }
+		}
+		const secretary = findSecretary(bots, route)
+		if (!active()) throw new CliError('dispatch_cancelled')
+		sending = true
+		const receipt = record(await cli([
+			'orchestration', 'send', '--from', cfg.creationSender, '--to', `bot:${secretary.id}`, '--chat', 'new', '--type', 'handoff',
+			'--subject', 'Bot Context Sync: deploy a role bot', '--body', options.body, '--full'
+		]))
+		assertDelivered(receipt)
+		return { status: 'delivered', to: secretary.name, message: `Handed to ${secretary.name}; press Create bot on the card it shows you. The bot is linked here as soon as it exists.` }
+	} catch (err) {
+		const result = failed(cfg.hostTag, err, sending)
+		return { status: result.status === 'offline' ? 'offline' : 'error', message: result.message }
+	}
 }

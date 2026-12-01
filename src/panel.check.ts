@@ -1,6 +1,8 @@
 import { defineCheck } from 'orca/testing'
 import type { SyncSnapshot } from './protocol.ts'
 
+const DEPLOY_COMMAND = 'node "C:/Users/you/.orca/scripts/bot-context-sync/propose-bot.mjs" analyst 0123456789abcdef0123456789abcdef'
+
 const baseSnapshot: SyncSnapshot = {
 	hostTag: 'host-a',
 	repoDir: '/Users/you/.orca/shared-sync',
@@ -69,9 +71,54 @@ export default defineCheck({
 				addRoleHosts: [{ tag: 'mac', pullOnly: false }, { tag: 'office', pullOnly: true }],
 				roles: [{
 					role: 'analyst', label: 'Analyst', targets: ['mac'],
-					offerCommand: 'orca bot create --offer --name analyst --purpose "Review the analyst role with the owner."',
+					deploy: { name: 'Analyst@mac', state: 'available' },
 					rows: [{ device: 'mac', botName: '', words: ['本机', '待在本机创建'], tone: 'pending', thisDevice: true }]
 				}]
+			})
+		}
+	},
+	deploy: {
+		requests: {
+			'sync.status': () => ({
+				...baseSnapshot,
+				hostTag: 'mac',
+				repoDir: 'C:\\Users\\you\\.orca\\shared-sync',
+				thisDevice: { hostTag: 'mac', label: 'Laptop', source: '.host' },
+				roles: [
+					{
+						role: 'analyst', label: 'Analyst', targets: ['mac', 'ejlo'],
+						deploy: { name: 'Analyst@mac', state: 'pending', since: 1795860000000, via: 'secretary', command: DEPLOY_COMMAND, message: 'Handed to Mac secretary; it shows you the card in its chat.' },
+						rows: [
+							{ device: 'mac', botName: '', words: ['本机', '待主人确认'], tone: 'pending', thisDevice: true },
+							{ device: 'ejlo', botName: 'Analyst@ejlo', words: ['共享已挂载', '.host 正常'], tone: 'ok', thisDevice: false, reportedAt: 1795850000000 }
+						]
+					},
+					{
+						role: 'scout', label: 'Scout', targets: ['mac'],
+						deploy: { name: 'Scout@mac', state: 'pending', since: 1795860000000, via: 'manual', command: DEPLOY_COMMAND.replace('analyst', 'scout'), message: "Run the command below from a bot's chat on this device (for example your secretary's) to show the card." },
+						rows: [{ device: 'mac', botName: '', words: ['本机', '待主人确认'], tone: 'pending', thisDevice: true }]
+					},
+					{
+						role: 'writer', label: 'Writer', targets: ['mac'],
+						deploy: { name: 'Writer@mac', state: 'offered', since: 1795860000000, via: 'secretary', command: DEPLOY_COMMAND.replace('analyst', 'writer'), message: "The card is waiting in Mac secretary's chat. Press Create bot there (keep the name, or keep the role's keyword in it); the bot is linked here as soon as it exists." },
+						rows: [{ device: 'mac', botName: '', words: ['本机', '待主人确认'], tone: 'pending', thisDevice: true }]
+					},
+					{
+						role: 'editor', label: 'Editor', targets: ['mac'],
+						deploy: { name: 'Editor@mac', state: 'refused', since: 1795860000000, via: 'secretary', message: 'Your owner already has a bot named Editor@mac; no card was shown. Pick another name.' },
+						rows: [{ device: 'mac', botName: '', words: ['本机', '待主人确认'], tone: 'pending', thisDevice: true }]
+					},
+					{
+						role: 'legacy', label: 'Legacy',
+						deploy: { name: 'Legacy@mac', state: 'available' },
+						rows: [{ device: 'mac', botName: '', words: ['本机', '未配置'], tone: 'pending', thisDevice: true }]
+					},
+					{
+						role: 'feeds', label: 'Feeds',
+						deploy: { name: 'Feeds@mac', state: 'unavailable', message: 'The shared role folder is not on this device yet; it arrives with a pull once a writable device has it.' },
+						rows: [{ device: 'mac', botName: '', words: ['本机', '未配置'], tone: 'pending', thisDevice: true }]
+					}
+				]
 			})
 		}
 	},

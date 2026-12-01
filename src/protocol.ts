@@ -68,13 +68,40 @@ export type RosterRow = {
 	reportedAt?: number | null
 }
 
+/**
+ * Deploying a role that has no bot on this device. `available`: Deploy proposes `name`. `pending`: the
+ * proposal waits for a bot to show the owner the card. `offered`: the card is shown; Orca creates the
+ * bot when the owner presses Create bot. `refused`: Orca did not show the card (`message` says why).
+ * `unavailable`: the role cannot be deployed here (`message` says why).
+ */
+export type DeployInfo = {
+	/** The proposed bot name, `<persona>@<hostTag>`. */
+	name?: string
+	state: 'available' | 'pending' | 'offered' | 'refused' | 'unavailable'
+	message?: string
+	/** When the pending proposal was made (epoch ms). */
+	since?: number
+	/** How the pending proposal travels: handed to the local secretary, or run by hand from a bot's chat. */
+	via?: 'secretary' | 'manual'
+	/** The command a bot on this device runs to show the card. */
+	command?: string
+}
+
+export type DeployResult = {
+	status: 'proposed' | 'pending' | 'present' | 'manual' | 'cancelled' | 'error'
+	message: string
+	/** The command a bot on this device runs to show the card, when one is pending. */
+	command?: string
+}
+
 /** All device instances of one persona/role. */
 export type RoleGroup = {
 	role: string
 	label: string
 	rows: RosterRow[]
 	targets?: HostTag[]
-	offerCommand?: string
+	/** Present while the role has no bot on this device. */
+	deploy?: DeployInfo
 }
 
 export type ThisDevice = {
@@ -138,6 +165,8 @@ declare module 'orca' {
 		'sync.mountLinks': { input?: Record<string, never>; output: MountResult }
 		'sync.addRole': { input: Omit<Declaration, 'desiredOn'> & { desiredOn?: HostTag[] }; output: DeclarationResult }
 		'sync.creationCards': { input: { roleId: string; localOnly: boolean }; output: CardResult[] }
+		'sync.deployRole': { input: { roleId: string; resend?: boolean }; output: DeployResult }
+		'sync.cancelDeploy': { input: { roleId: string }; output: DeployResult }
 		'sync.pruneLinks': { input: { dryRun?: boolean } | undefined; output: PruneResult }
 	}
 	interface PluginPanelEvents {
