@@ -978,30 +978,40 @@ test('Deploy refuses a name another bot holds, an excluded role, a pull-only dev
 	}
 })
 
-test('a proposal no bot answered within a day, or whose role is gone, is dropped', async () => {
+test('a proposal is dropped when no bot answered within a day, its role is gone, or its declaration changed', async () => {
 	const h = makeHarness()
 	try {
 		fs.mkdirSync(path.join(h.repoDir, '.git'))
 		const fleetFile = path.join(h.repoDir, 'fleet.json')
-		fs.writeFileSync(fleetFile, JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] }, scout: { label: 'Scout', keywords: ['Scout'], purpose: 'Watch.' } } }))
+		const writer = { label: 'Writer', keywords: ['Writer'], purpose: 'Draft the newsletter.' }
+		fs.writeFileSync(fleetFile, JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] }, scout: { label: 'Scout', keywords: ['Scout'], purpose: 'Watch.' }, writer } }))
 		const worker = await mountWorker({
 			default: createWorkerActivator({ ...baseDeps(h, async () => upToDate('abc1234', h.clock.now)), orcaCli: async () => assert.fail('no route') }),
 			deactivate
 		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac' } }) })
 		await settleBackground()
-		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).status, 'manual')
-		assert.equal((await worker.request('sync.deployRole', { roleId: 'scout' })).status, 'manual')
+		for (const roleId of ['analyst', 'scout', 'writer']) assert.equal((await worker.request('sync.deployRole', { roleId })).status, 'manual')
 		const dir = offersDir(stableScriptDir(h.root))
-		assert.equal(fs.readdirSync(dir).length, 2)
-		// The declaration of scout goes away, and a day passes without a bot of analyst.
-		fs.writeFileSync(fleetFile, JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const writerCommand = readOffer(dir, 'writer')
+		assert.equal(fs.readdirSync(dir).length, 3)
+		// The writer's label changes (its old name would no longer be the role's), scout goes away, and a day passes without a bot of analyst.
+		fs.writeFileSync(fleetFile, JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] }, writer: { ...writer, label: 'Writer Prime' } } }))
 		h.clock.now += 25 * 60 * 60 * 1000
 		await worker.request('sync.now')
 		await h.waitForSettled(1)
 		assert.deepEqual(fs.readdirSync(dir), [])
-		assert.match(worker.logs.join('\n'), /deploy proposal for analyst dropped: no bot of the role appeared within a day/)
-		assert.match(worker.logs.join('\n'), /deploy proposal for scout dropped: the role or this device changed/)
-		assert.equal((await worker.request('sync.status')).roles?.find((g) => g.role === 'analyst')?.deploy?.state, 'available')
+		const logs = worker.logs.join('\n')
+		assert.match(logs, /deploy proposal for analyst dropped: no bot of the role appeared within a day/)
+		assert.match(logs, /deploy proposal for scout dropped: the role or this device changed/)
+		assert.match(logs, /deploy proposal for writer dropped: the role declaration changed/)
+		const status = await worker.request('sync.status')
+		assert.equal(status.roles?.find((g) => g.role === 'analyst')?.deploy?.state, 'available')
+		assert.deepEqual(status.roles?.find((g) => g.role === 'writer')?.deploy, { name: 'Writer Prime@mac', state: 'available' })
+		// The old writer command is stale: deploying again proposes the new name with a new token.
+		const again = await worker.request('sync.deployRole', { roleId: 'writer' })
+		assert.equal(again.status, 'manual')
+		assert.notEqual(readOffer(dir, 'writer')?.token, writerCommand?.token)
+		assert.equal(readOffer(dir, 'writer')?.name, 'Writer Prime@mac')
 		await worker.deactivate()
 	} finally {
 		fs.rmSync(h.root, { recursive: true, force: true })

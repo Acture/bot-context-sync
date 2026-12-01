@@ -10,6 +10,7 @@
 // Dependency-free; the plugin copies it to ~/.orca/scripts/bot-context-sync/ (keep in step with deploy.ts).
 
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -20,10 +21,21 @@ const FIELD_MAX = { purpose: 240, watches: 400, does: 400, reports: 400 }
 const OPTIONAL_FIELDS = ['watches', 'does', 'reports']
 const oneLine = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max && !/\p{Cc}/u.test(value)
 
+/** The proposal's files: lower-case ID plus a hash of the exact ID, as deploy.ts names them. */
 export function offerFiles(scriptDir, roleId) {
-	const key = roleId.toLowerCase()
+	const key = `${roleId.toLowerCase()}-${createHash('sha256').update(roleId).digest('hex').slice(0, 8)}`
 	const dir = path.join(scriptDir, 'offers')
-	return { dir, offer: path.join(dir, `offer-${key}.json`), result: path.join(dir, `result-${key}.json`) }
+	return { dir, offer: path.join(dir, `offer-${key}.json`), result: path.join(dir, `result-${key}.json`), claim: (token) => path.join(dir, `claim-${key}-${token}`) }
+}
+
+/** Claim this command once, atomically: false when it already ran (or runs). A folder that cannot be written claims nothing. */
+function claim(file, now) {
+	try {
+		fs.writeFileSync(file, `${now()}\n`, { flag: 'wx' })
+		return true
+	} catch (err) {
+		return err && err.code === 'EEXIST' ? false : true
+	}
 }
 
 function readJson(file) {
@@ -146,9 +158,13 @@ export async function propose({ scriptDir, argv, env = process.env, run = runOrc
 	if (!offer) {
 		return { exitCode: 0, message: `Nothing to do: no pending deploy of ${roleId} matches this command (it was deployed, cancelled or replaced by a newer one).` }
 	}
-	const earlier = readJson(files.result)
-	if (earlier && earlier.token === token && earlier.offered === true) {
-		return { exitCode: 0, message: `Already proposed the ${roleId} role bot; the card is in the chat where it was run. Nothing else to do.` }
+	// Each command runs Orca at most once, whatever the outcome: a run that timed out may still have
+	// shown a card. Try again in the panel makes a new command.
+	if (!claim(files.claim(token), now)) {
+		const earlier = readJson(files.result)
+		return earlier && earlier.token === token && earlier.offered === true
+			? { exitCode: 0, message: `Already proposed the ${roleId} role bot; the card is in the chat where it was run. Nothing else to do.` }
+			: { exitCode: 1, message: `This command already ran; press Try again in Bot Sync for a new one if no card appeared. Nothing else to do.` }
 	}
 	const finish = (answer, exitCode) => {
 		const saved = writeResult(files.result, { version: 1, token, offered: answer.offered, message: answer.message, ...(answer.code ? { code: answer.code } : {}), at: now() })

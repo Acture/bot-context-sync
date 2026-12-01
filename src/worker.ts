@@ -21,6 +21,7 @@ import {
 	removeOffer,
 	RESEND_AFTER_MS,
 	roleDirState,
+	sameProposal,
 	writeOffer,
 	type Offer
 } from './deploy.ts'
@@ -490,10 +491,19 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					else finishDeploy(offer, instance, linkErrors)
 					continue
 				}
-				const known = offer.hostTag === cfg.hostTag && cfg.roles.some((r) => r.id === offer.roleId)
-				if (!known || now() - offer.createdAt > OFFER_TTL_MS) {
+				const role = offer.hostTag === cfg.hostTag ? cfg.roles.find((r) => r.id === offer.roleId) : undefined
+				const current = role ? deployProposal(role, cfg.hostTag, cfg.roles) : null
+				// A proposal must still say what the declaration says: a renamed label or keyword, or new SOUL lines, retire it.
+				const why = !role
+					? 'the role or this device changed'
+					: !current || !('proposal' in current) || !sameProposal(offer, current.proposal)
+						? 'the role declaration changed'
+						: now() - offer.createdAt > OFFER_TTL_MS
+							? 'no bot of the role appeared within a day'
+							: null
+				if (why) {
 					removeOffer(offerDir, offer.roleId)
-					orca.log(`deploy proposal for ${offer.roleId} dropped: ${known ? 'no bot of the role appeared within a day' : 'the role or this device changed'}`)
+					orca.log(`deploy proposal for ${offer.roleId} dropped: ${why}`)
 					continue
 				}
 				pending.set(offer.roleId, offer)
@@ -1046,7 +1056,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				})
 				if (blocker) return { status: 'error', message: blocker }
 				const existing = readOffer(offerDir, role.id)
-				if (existing && existing.hostTag === cfg.hostTag && now() - existing.createdAt <= OFFER_TTL_MS) {
+				// A proposal that no longer matches the declaration is replaced, not repeated.
+				if (existing && existing.hostTag === cfg.hostTag && sameProposal(existing, proposal) && now() - existing.createdAt <= OFFER_TTL_MS) {
 					const age = now() - existing.createdAt
 					const command = proposeCommand(proposeScript, role.id, existing.token)
 					const withCommand = command ? { command } : {}
@@ -1079,7 +1090,14 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					removeOffer(offerDir, role.id)
 					return { status: 'error', message: handoff.message }
 				}
-				if (handoff.status === 'delivered') writeOffer(offerDir, { ...offer, via: 'secretary', ...(handoff.to ? { deliveredTo: handoff.to } : {}) })
+				if (handoff.status === 'delivered') {
+					// The secretary already has the command; a failed note about it must not read as a failed deploy.
+					try {
+						writeOffer(offerDir, { ...offer, via: 'secretary', ...(handoff.to ? { deliveredTo: handoff.to } : {}) })
+					} catch (err) {
+						orca.log(`deploy proposal for ${role.id} was handed over, but noting that failed: ${err instanceof Error ? err.message : String(err)}`)
+					}
+				}
 				orca.log(`deploy of ${role.id} proposed as ${offer.name} (${handoff.status === 'delivered' ? `handed to ${handoff.to ?? 'the secretary'}` : 'waiting for the command to be run'})`)
 				return handoff.status === 'delivered'
 					? { status: 'proposed', message: handoff.message, command }

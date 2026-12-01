@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { findSecretKind, roleIdProblem, type RoleDef } from './config.ts'
@@ -82,6 +83,8 @@ function fallbackPurpose(role: RoleDef): string {
 export function deployProposal(role: RoleDef, hostTag: HostTag, roles: readonly RoleDef[]): { proposal: Proposal } | { problem: string } {
 	const idProblem = roleIdProblem(role.id)
 	if (idProblem) return { problem: `The role ID cannot name a bot folder on every device (${idProblem}).` }
+	const twin = roles.find((r) => r.id !== role.id && r.id.toLowerCase() === role.id.toLowerCase())
+	if (twin) return { problem: `Another role's ID (${twin.id}) differs only in letter case, and Windows and macOS keep one folder for both; rename one.` }
 	const name = deployName(role, hostTag, roles)
 	if (!name) return { problem: "No bot name would belong to this role: neither its label nor its ID contains one of its keywords, or an earlier role's keyword matches first." }
 	const proposal: Proposal = { roleId: role.id, name, purpose: role.purpose ?? fallbackPurpose(role) }
@@ -94,6 +97,11 @@ export function deployProposal(role: RoleDef, hostTag: HostTag, roles: readonly 
 	const secret = findSecretKind(JSON.stringify(proposal))
 	if (secret) return { problem: `The role declaration contains a possible ${secret}; fix it in fleet.json first.` }
 	return { proposal }
+}
+
+/** Whether a pending proposal still says exactly what the role declaration says now. */
+export function sameProposal(offer: Proposal, proposal: Proposal): boolean {
+	return (['roleId', 'name', 'purpose', 'watches', 'does', 'reports'] as const).every((key) => offer[key] === proposal[key])
 }
 
 /** Why a valid proposal cannot be deployed on this device right now, or null. */
@@ -144,13 +152,37 @@ export function offersDir(scriptDir: string): string {
 	return path.join(scriptDir, 'offers')
 }
 
-/** Role IDs are file names here: refuse anything but the role ID characters (no separators, no `..`). */
+/**
+ * A role's part of the file names: the ID in lower case (one file on case-insensitive file systems)
+ * and 8 hex digits of a hash of the exact ID, so `Foo` and `foo` never share a file. Only role ID
+ * characters are accepted (no separators, no `..`). Keep in step with propose-bot.mjs.
+ */
 function fileKey(roleId: string): string {
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(roleId)) throw new Error(`Not a role ID: ${JSON.stringify(roleId.slice(0, 80))}`)
-	return roleId.toLowerCase()
+	return `${roleId.toLowerCase()}-${createHash('sha256').update(roleId).digest('hex').slice(0, 8)}`
 }
-const offerFile = (dir: string, roleId: string): string => path.join(dir, `offer-${fileKey(roleId)}.json`)
-const resultFile = (dir: string, roleId: string): string => path.join(dir, `result-${fileKey(roleId)}.json`)
+
+/** The files of `roleId`'s proposal: the proposal, propose-bot.mjs's answer, and the prefix of its per-command claims. */
+export function offerPaths(dir: string, roleId: string): { offer: string; result: string; claimPrefix: string } {
+	const key = fileKey(roleId)
+	return { offer: path.join(dir, `offer-${key}.json`), result: path.join(dir, `result-${key}.json`), claimPrefix: `claim-${key}-` }
+}
+const offerFile = (dir: string, roleId: string): string => offerPaths(dir, roleId).offer
+const resultFile = (dir: string, roleId: string): string => offerPaths(dir, roleId).result
+
+/** Remove the claims propose-bot.mjs made for `roleId`'s commands (each command runs Orca at most once). */
+function removeClaims(dir: string, roleId: string): void {
+	const { claimPrefix } = offerPaths(dir, roleId)
+	let names: string[]
+	try {
+		names = fs.readdirSync(dir)
+	} catch {
+		return
+	}
+	for (const name of names) {
+		if (name.startsWith(claimPrefix)) fs.rmSync(path.join(dir, name), { force: true })
+	}
+}
 
 const TOKEN = /^[a-f0-9]{16,64}$/
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -199,12 +231,15 @@ function writeAtomically(file: string, text: string): void {
 	}
 }
 
-/** Write the pending proposal for its role; a result of an earlier proposal is dropped. */
+/** Write the pending proposal for its role; the answer and claims of an earlier proposal are dropped. */
 export function writeOffer(dir: string, offer: Offer): void {
 	fs.mkdirSync(dir, { recursive: true })
 	if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`Refusing to write offers through a link: ${dir}`)
 	const previous = readOffer(dir, offer.roleId)
-	if (previous?.token !== offer.token) fs.rmSync(resultFile(dir, offer.roleId), { force: true })
+	if (previous?.token !== offer.token) {
+		fs.rmSync(resultFile(dir, offer.roleId), { force: true })
+		removeClaims(dir, offer.roleId)
+	}
 	writeAtomically(offerFile(dir, offer.roleId), `${JSON.stringify(offer, null, 2)}\n`)
 }
 
@@ -256,6 +291,7 @@ export function readOfferResult(dir: string, roleId: string, token: string): Off
 export function removeOffer(dir: string, roleId: string): void {
 	fs.rmSync(offerFile(dir, roleId), { force: true })
 	fs.rmSync(resultFile(dir, roleId), { force: true })
+	removeClaims(dir, roleId)
 }
 
 /** Names and modification times of a folder's entries (of `inner` in each, when given): changes when they do. */

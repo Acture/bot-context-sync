@@ -12,12 +12,14 @@ import {
 	deployProposal,
 	describeDeploy,
 	listOffers,
+	offerPaths,
 	offersDir,
 	proposeCommand,
 	readOffer,
 	readOfferResult,
 	removeOffer,
 	roleDirState,
+	sameProposal,
 	writeOffer,
 	type Offer
 } from './deploy.ts'
@@ -80,6 +82,17 @@ test('the proposal takes its SOUL lines from the role declaration, and refuses w
 	assert.match((deployProposal(leaky, 'mac', [leaky]) as { problem: string }).problem, /possible GitHub token/)
 	const twoLines = { ...role('analyst'), does: 'One\nTwo' }
 	assert.match((deployProposal(twoLines, 'mac', [twoLines]) as { problem: string }).problem, /does must be one line/)
+	// Two IDs that differ only in letter case would share one folder on Windows and macOS.
+	const twins = [role('analyst'), { ...role('analyst'), id: 'Analyst' }]
+	assert.match((deployProposal(twins[0], 'mac', twins) as { problem: string }).problem, /Another role's ID \(Analyst\) differs only in letter case/)
+})
+
+test('a pending proposal still matches only while the declaration says the same', () => {
+	const current = (deployProposal(role('analyst'), 'mac', ROLES) as { proposal: Parameters<typeof sameProposal>[1] }).proposal
+	assert.ok(sameProposal({ ...current }, current))
+	assert.ok(!sameProposal({ ...current, name: 'Analyst Pro@mac' }, current))
+	assert.ok(!sameProposal({ ...current, reports: undefined }, current))
+	assert.ok(!sameProposal({ ...current, purpose: 'Something else.' }, current))
 })
 
 test('deploy is blocked by a taken name, an excluded name, another device, or a missing folder on a pull-only device', () => {
@@ -138,27 +151,38 @@ test('proposals are stored per role, results count only for their own token, and
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-deploy-offers-'))
 	try {
 		const dir = offersDir(root)
+		const files = offerPaths(dir, 'analyst')
 		assert.deepEqual(listOffers(dir), [])
 		writeOffer(dir, offer())
 		assert.deepEqual(readOffer(dir, 'analyst'), offer())
 		assert.equal(readOffer(dir, 'Analyst'), null)
-		fs.writeFileSync(path.join(dir, 'result-analyst.json'), JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.\u0007', at: 5 }))
+		fs.writeFileSync(files.result, JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.\u0007', at: 5 }))
 		assert.deepEqual(readOfferResult(dir, 'analyst', TOKEN), { version: 1, token: TOKEN, offered: true, message: 'Shown.', at: 5 })
 		assert.equal(readOfferResult(dir, 'analyst', 'f'.repeat(32)), null)
-		// The same proposal again keeps its result; a new one (new token) drops it.
+		// The same proposal again keeps its result and claim; a new one (new token) drops both.
+		const claim = path.join(dir, `${files.claimPrefix}${TOKEN}`)
+		fs.writeFileSync(claim, '1')
 		writeOffer(dir, offer({ via: 'secretary', deliveredTo: 'Mac secretary' }))
-		assert.ok(readOfferResult(dir, 'analyst', TOKEN))
+		assert.ok(readOfferResult(dir, 'analyst', TOKEN) && fs.existsSync(claim))
 		writeOffer(dir, offer({ token: 'f'.repeat(32) }))
 		assert.equal(readOfferResult(dir, 'analyst', TOKEN), null)
-		// Malformed or foreign files are ignored.
+		assert.equal(fs.existsSync(claim), false)
+		// IDs that differ only in letter case never share a file, even on a case-insensitive file system.
+		assert.notEqual(offerPaths(dir, 'Analyst').offer.toLowerCase(), files.offer.toLowerCase())
+		writeOffer(dir, offer({ roleId: 'Analyst', token: 'e'.repeat(32) }))
+		assert.deepEqual(listOffers(dir).map((o) => `${o.roleId}:${o.token[0]}`).sort(), ['Analyst:e', 'analyst:f'])
+		removeOffer(dir, 'Analyst')
+		assert.equal(readOffer(dir, 'analyst')?.token, 'f'.repeat(32))
+		// Malformed or misplaced files are ignored.
 		fs.writeFileSync(path.join(dir, 'offer-broken.json'), '{ nope')
 		fs.writeFileSync(path.join(dir, 'offer-other.json'), JSON.stringify(offer()))
 		assert.deepEqual(listOffers(dir).map((o) => o.roleId), ['analyst'])
 		assert.equal(readOffer(dir, '../analyst'), null)
 		assert.throws(() => removeOffer(dir, '..\\..\\x'), /Not a role ID/)
+		fs.writeFileSync(path.join(dir, `${files.claimPrefix}${'f'.repeat(32)}`), '1')
 		removeOffer(dir, 'analyst')
 		assert.deepEqual(listOffers(dir), [])
-		assert.ok(!fs.readdirSync(dir).some((name) => name.includes('analyst')))
+		assert.deepEqual(fs.readdirSync(dir).sort(), ['offer-broken.json', 'offer-other.json'])
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
@@ -259,30 +283,45 @@ test('propose-bot.mjs passes the declaration to orca bot create --offer as plain
 		assert.equal(calls().length, 1)
 
 		// Outside a bot's chat Orca cannot show a card: say so, without asking it.
-		const second = 'b'.repeat(32)
-		writeOffer(dir, offer({ token: second }))
+		const next = (letter: string): string => {
+			writeOffer(dir, offer({ token: letter.repeat(32) }))
+			return letter.repeat(32)
+		}
+		const second = next('b')
 		const { ORCA_AGENT_SESSION_ID: _session, ...noSession } = env
 		const outside = await run(process.execPath, [script, 'analyst', second], noSession)
 		assert.equal(outside.code, 2)
 		assert.match(outside.stdout, /Run this from a bot's chat in Orca/)
 		assert.equal(readOfferResult(dir, 'analyst', second)?.code, 'not_in_bot_chat')
+		// Whatever its outcome, a command runs Orca at most once; Try again in the panel makes a new one.
+		const rerun = await run(process.execPath, [script, 'analyst', second], env)
+		assert.equal(rerun.code, 1)
+		assert.match(rerun.stdout, /This command already ran; press Try again/)
 		assert.equal(calls().length, 1)
 
-		// Orca refuses a taken name; its words reach the panel.
-		const taken = await run(process.execPath, [script, 'analyst', second], { ...env, FAKE_ORCA_ANSWER: 'taken' })
+		// Orca refuses a taken name; its words reach the panel, not the bot.
+		const third = next('c')
+		const taken = await run(process.execPath, [script, 'analyst', third], { ...env, FAKE_ORCA_ANSWER: 'taken' })
 		assert.equal(taken.code, 1)
 		assert.ok(!taken.stdout.includes('Analyst@mac'), taken.stdout)
 		assert.deepEqual(
-			[readOfferResult(dir, 'analyst', second)?.offered, readOfferResult(dir, 'analyst', second)?.message],
+			[readOfferResult(dir, 'analyst', third)?.offered, readOfferResult(dir, 'analyst', third)?.message],
 			[false, 'Your owner already has a bot named Analyst@mac; no card was shown. Pick another name.']
 		)
-		const refused = await run(process.execPath, [script, 'analyst', second], { ...env, FAKE_ORCA_ANSWER: 'error' })
+		const fourth = next('d')
+		const refused = await run(process.execPath, [script, 'analyst', fourth], { ...env, FAKE_ORCA_ANSWER: 'error' })
 		assert.equal(refused.code, 1)
-		assert.equal(readOfferResult(dir, 'analyst', second)?.code, 'invalid_argument')
-		const missing = await run(process.execPath, [script, 'analyst', second], { ...env, ORCA_CLI_COMMAND: path.join(root, 'no-such-orca') })
+		assert.equal(readOfferResult(dir, 'analyst', fourth)?.code, 'invalid_argument')
+		const fifth = next('e')
+		const missing = await run(process.execPath, [script, 'analyst', fifth], { ...env, ORCA_CLI_COMMAND: path.join(root, 'no-such-orca') })
 		assert.equal(missing.code, 1)
-		assert.equal(readOfferResult(dir, 'analyst', second)?.code, 'orca_cli_unavailable')
+		assert.equal(readOfferResult(dir, 'analyst', fifth)?.code, 'orca_cli_unavailable')
 		assert.equal(calls().length, 3)
+		// Two bots handed the same command at once: only one reaches Orca.
+		const sixth = next('a')
+		const both = await Promise.all([1, 2].map(() => run(process.execPath, [script, 'analyst', sixth], env)))
+		assert.ok(both.some((r) => r.code === 0), JSON.stringify(both))
+		assert.equal(calls().length, 4)
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
