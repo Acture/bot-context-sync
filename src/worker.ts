@@ -1,10 +1,29 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseConfig, type PluginConfig } from './config.ts'
 import { readFleetFile, resolveConfig, targetHosts } from './fleet.ts'
-import { offerCommand, runOrcaCli, sendCreationCards, type OrcaCli } from './cards.ts'
+import { runOrcaCli, sendCreationCards, sendDeployHandoff, type OrcaCli } from './cards.ts'
+import {
+	createRoleDir,
+	deployBlocker,
+	deployBody,
+	deployProposal,
+	describeDeploy,
+	folderSignature,
+	listOffers,
+	OFFER_TTL_MS,
+	offersDir,
+	proposeCommand,
+	readOffer,
+	readOfferResult,
+	removeOffer,
+	RESEND_AFTER_MS,
+	roleDirState,
+	writeOffer,
+	type Offer
+} from './deploy.ts'
 import { parseDeclaration } from './provision.ts'
 import { listConflictFiles, runGitSync, type SyncOptions, type SyncResult } from './git-sync.ts'
 import {
@@ -20,15 +39,33 @@ import {
 import {
 	ensureHostFiles,
 	inspectBotLinks,
+	listBots,
 	mountBotLinks,
 	pruneStaleLinks,
 	type HostFileSyncResult,
 	type OwnershipOptions,
 	type PairedBot
 } from './links.ts'
-import { bundledMcpServerPath, stableMcpServerPath, syncMcpServerCopy } from './mcp-copy.ts'
+import {
+	bundledMcpServerPath,
+	bundledProposeScriptPath,
+	stableMcpServerPath,
+	stableProposeScriptPath,
+	stableScriptDir,
+	syncMcpServerCopy
+} from './mcp-copy.ts'
 import { redactCredentials } from './paths.ts'
-import type { CardResult, DeclarationResult, HostTag, MountResult, PruneResult, SyncSnapshot } from './protocol.ts'
+import type {
+	CardResult,
+	DeclarationResult,
+	DeployResult,
+	HostTag,
+	MountEntry,
+	MountResult,
+	PruneResult,
+	RoleGroup,
+	SyncSnapshot
+} from './protocol.ts'
 
 const STORAGE_SNAPSHOT_KEY = 'sync.snapshot'
 const STORAGE_PENDING_ROLES = 'sync.notifiedMissingRoles'
@@ -76,6 +113,12 @@ export type WorkerDeps = {
 	onSyncSettled?: (snapshot: SyncSnapshot) => void
 	/** The plugin's own mcp-server.mjs to keep copied to ~/.orca/scripts (tests); null skips the copy. */
 	mcpServerSource?: string | null
+	/** The plugin's own propose-bot.mjs to keep copied next to it (tests); null skips the copy. */
+	proposeScriptSource?: string | null
+	/** How often a pending deploy checks for its new bot, in ms; 0 never (default 2000, 0 with disableTimers). */
+	deployWatchMs?: number
+	/** Token for a new deploy proposal (tests). */
+	newToken?: () => string
 	/** Running under `orca plugin check` (default: see underPluginCheck): no git and no file changes at all. */
 	pluginCheck?: boolean
 }
@@ -186,6 +229,12 @@ function yieldToEventLoop(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve))
 }
 
+function ago(ms: number): string {
+	if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))} s ago`
+	if (ms < 3_600_000) return `${Math.round(ms / 60_000)} min ago`
+	return `${Math.round(ms / 3_600_000)} h ago`
+}
+
 let activeCleanup: (() => void) | null = null
 
 export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerApi) => void {
@@ -216,6 +265,10 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		let gitRunning = false
 		let declaring = false
 		let sendingCards = false
+		let deploying = false
+		const proposeScript = stableProposeScriptPath(orcaRoot)
+		const offerDir = offersDir(stableScriptDir(orcaRoot))
+		const newToken = deps.newToken ?? (() => randomUUID().replace(/-/g, ''))
 
 		/**
 		 * Whether the plugin may touch git and the filesystem: only once a shared repository is set or
@@ -344,9 +397,18 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		let mcpCopyChecked = false
 
+		/** Copy propose-bot.mjs next to the MCP server copy when its bytes differ; an error message, or null. */
+		const installProposeScript = (): string | null => {
+			const source = deps.proposeScriptSource === undefined ? bundledProposeScriptPath() : deps.proposeScriptSource
+			if (source === null) return null
+			const res = syncMcpServerCopy(source, proposeScript)
+			if (res.status === 'written') orca.log(`propose script copy updated: ${res.target}`)
+			return res.status === 'error' ? res.error : null
+		}
+
 		/**
-		 * Copy the bundled mcp-server.mjs to ~/.orca/scripts/bot-context-sync/ when its bytes differ, once
-		 * per start, and only once the plugin is active.
+		 * Copy the bundled mcp-server.mjs (and propose-bot.mjs) to ~/.orca/scripts/bot-context-sync/ when
+		 * their bytes differ, once per start, and only once the plugin is active.
 		 */
 		const keepMcpServerCopyCurrent = (cfg: PluginConfig): void => {
 			if (mcpCopyChecked || disposed || !isActive(cfg)) {
@@ -354,15 +416,16 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			}
 			mcpCopyChecked = true
 			const source = deps.mcpServerSource === undefined ? bundledMcpServerPath() : deps.mcpServerSource
-			if (source === null) {
-				return
+			if (source !== null) {
+				const res = syncMcpServerCopy(source, stableMcpServerPath(orcaRoot))
+				if (res.status === 'written') {
+					orca.log(`MCP server copy updated: ${res.target}`)
+				} else if (res.status === 'error') {
+					orca.log(`MCP server copy failed (${res.target}): ${res.error}`)
+				}
 			}
-			const res = syncMcpServerCopy(source, stableMcpServerPath(orcaRoot))
-			if (res.status === 'written') {
-				orca.log(`MCP server copy updated: ${res.target}`)
-			} else if (res.status === 'error') {
-				orca.log(`MCP server copy failed (${res.target}): ${res.error}`)
-			}
+			const proposeError = installProposeScript()
+			if (proposeError) orca.log(`propose script copy failed (${proposeScript}): ${proposeError}`)
 		}
 
 		// ---- this device's bots: .host migration, link state, manifest, roster --------------
@@ -388,6 +451,92 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		}
 
 		type LocalState = Pick<SyncSnapshot, 'mounts' | 'mountErrors' | 'roles' | 'thisDevice' | 'legacyHostFilesKept' | 'addRoleHosts'>
+
+		// ---- deploying a role to this device ------------------------------------------------
+
+		/** A proposal is done once a bot of its role runs here: say whether linking it worked. */
+		const finishDeploy = (offer: Offer, instance: MountEntry, linkErrors: readonly string[]): void => {
+			removeOffer(offerDir, offer.roleId)
+			if (instance.healthy) {
+				orca.log(`deployed ${instance.botName} for ${offer.roleId}: shared context and .host linked`)
+				notify('Bot Context Sync: bot deployed', `${instance.botName} runs here, linked to the shared ${offer.roleId} context.`)
+				return
+			}
+			const prefix = `${instance.folder}:`
+			const why = linkErrors.find((e) => e.startsWith(prefix))?.slice(prefix.length).trim() ?? (instance.sharedLinked ? '.host is missing' : 'the shared link is missing')
+			orca.log(`deployed ${instance.botName} for ${offer.roleId}, but linking failed: ${why}`)
+			notify('Bot Context Sync: deployed bot needs Repair Links', `${instance.botName} was created, but linking it failed: ${why}`)
+		}
+
+		/**
+		 * Settle pending proposals (done once a bot of the role runs here; dropped after a day, or when the
+		 * role or this device changed) and describe Deploy for each configured role with no bot here.
+		 * Returns whether a proposal is still waiting for its bot.
+		 */
+		const applyDeployState = (
+			cfg: PluginConfig,
+			roles: RoleGroup[],
+			mounts: readonly MountEntry[],
+			linkErrors: readonly string[],
+			ownership: OwnershipOptions
+		): boolean => {
+			const pending = new Map<string, Offer>()
+			let waiting = false
+			for (const offer of listOffers(offerDir)) {
+				const instance = mounts.find((m) => m.role === offer.roleId)
+				if (instance) {
+					// While git runs nothing is linked; settle after the sync.
+					if (gitRunning) waiting = true
+					else finishDeploy(offer, instance, linkErrors)
+					continue
+				}
+				const known = offer.hostTag === cfg.hostTag && cfg.roles.some((r) => r.id === offer.roleId)
+				if (!known || now() - offer.createdAt > OFFER_TTL_MS) {
+					removeOffer(offerDir, offer.roleId)
+					orca.log(`deploy proposal for ${offer.roleId} dropped: ${known ? 'no bot of the role appeared within a day' : 'the role or this device changed'}`)
+					continue
+				}
+				pending.set(offer.roleId, offer)
+			}
+			const excluded = makeIsExcluded(cfg.excludeBots)
+			let botNames: string[] | null = null
+			for (const group of roles) {
+				const role = cfg.roles.find((r) => r.id === group.role)
+				if (!role || group.rows.some((r) => r.thisDevice && r.botName) || excluded(role.id) || excluded(role.label)) continue
+				const offer = pending.get(role.id) ?? null
+				const plan = deployProposal(role, cfg.hostTag, cfg.roles)
+				const name = 'proposal' in plan ? plan.proposal.name : null
+				let problem = 'problem' in plan ? plan.problem : null
+				if (name && !offer) {
+					botNames ??= listBots(orcaRoot).map((b) => b.botName)
+					problem = deployBlocker({
+						name,
+						hostTag: cfg.hostTag,
+						localBotNames: botNames,
+						excludedName: excluded(name),
+						owner: ownership.ownershipOf?.({ id: null, botName: name, role: role.id }).device ?? cfg.hostTag,
+						roleDir: roleDirState(cfg.repoDir, role.id),
+						pullOnly: cfg.pullOnly
+					})
+				}
+				group.deploy = describeDeploy({
+					name,
+					problem,
+					offer,
+					result: offer ? readOfferResult(offerDir, role.id, offer.token) : null,
+					command: offer ? proposeCommand(proposeScript, role.id, offer.token) : null
+				})
+				if (offer) {
+					for (const row of group.rows) {
+						if (row.thisDevice && !row.botName) {
+							row.words = ['本机', '待主人确认']
+							row.tone = 'pending'
+						}
+					}
+				}
+			}
+			return waiting || pending.size > 0
+		}
 
 		/**
 		 * One pass over this device's bots. While the plugin is active it writes only what differs:
@@ -439,26 +588,32 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				paired: linkState.paired ?? [],
 				manifests
 			})
+			const excluded = makeIsExcluded(cfg.excludeBots)
 			for (const group of roles) {
-				const def = cfg.roles.find((r) => r.id === group.role)
-				const excluded = makeIsExcluded(cfg.excludeBots)
 				if (excluded(group.role) || excluded(group.label)) {
 					for (const row of group.rows.filter((r) => r.thisDevice && !r.botName)) {
 						row.words = row.words.map((word) => word === '待在本机创建' ? '未配置' : word)
 					}
 				}
-				if (active && def?.purpose && group.targets?.includes(cfg.hostTag) && group.rows.some((r) => r.thisDevice && r.words.includes('待在本机创建'))) {
-					const command = offerCommand(group.role)
-					if (command) group.offerCommand = command
+			}
+			let deployErrors: string[] = []
+			let deployPending = false
+			if (active) {
+				try {
+					deployPending = applyDeployState(cfg, roles, linkState.mounts, hostRes.errors, ownership)
+				} catch (err) {
+					deployErrors = [`Deploy state unavailable: ${err instanceof Error ? err.message : String(err)}`]
 				}
 			}
+			watchDeploys(deployPending)
 			return {
 				mounts: linkState.mounts,
 				mountErrors: [
 					...cfg.notes,
 					...linkState.errors,
 					...hostRes.errors,
-					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand; merge it into .host and delete it): ${f}`)
+					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand; merge it into .host and delete it): ${f}`),
+					...deployErrors
 				],
 				roles,
 				addRoleHosts: active && !cfg.pullOnly && !cfg.rolesOverride && !fleet.error ? targetHosts(cfg, fleet.fleet) : [],
@@ -471,6 +626,32 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		let localRefresh: Promise<void> | null = null
 		let lastLocalRefreshAt = Number.NEGATIVE_INFINITY
+
+		// While a deploy proposal waits, look for its bot every few seconds (cheap: folder names and
+		// bot.json times), and refresh as soon as a bot appears or the proposal's result arrives.
+		const deployWatchMs = deps.deployWatchMs ?? (deps.disableTimers ? 0 : 2_000)
+		let deployTimer: ReturnType<typeof setInterval> | null = null
+		let deployWatchKey = ''
+		const deployWatchState = (): string => `${folderSignature(path.join(orcaRoot, 'bots'), 'bot.json')}\n${folderSignature(offerDir)}`
+		function watchDeploys(pending: boolean): void {
+			if (!pending || disposed || pluginCheck || deployWatchMs <= 0) {
+				if (deployTimer) {
+					clearInterval(deployTimer)
+					deployTimer = null
+				}
+				return
+			}
+			if (deployTimer) return
+			deployWatchKey = deployWatchState()
+			deployTimer = setInterval(() => {
+				if (disposed || localRefresh || declaring) return
+				const key = deployWatchState()
+				if (key === deployWatchKey) return
+				deployWatchKey = key
+				refreshLocalState(true)
+			}, deployWatchMs)
+			deployTimer.unref?.()
+		}
 
 		const refreshLocalState = (force = false): void => {
 			if (disposed || pluginCheck || declaring || localRefresh) {
@@ -515,7 +696,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				if (JSON.stringify(already) === JSON.stringify(pending)) return
 				await orca.storage.set(key, pending)
 				const fresh = pending.filter((id) => !already.includes(id)).length
-				if (fresh) notify('Bot Context Sync: 待在本机创建', `${fresh} new role(s) target this device. Open Bot Sync to review creation offers.`)
+				if (fresh) notify('Bot Context Sync: 待在本机创建', `${fresh} new role(s) target this device. Open Bot Sync and press Deploy to propose them here.`)
 			} catch {
 				// Without durable deduplication, prefer not to repeat notifications.
 			}
@@ -792,25 +973,141 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			}
 		}
 
+		/** Show the panel the current local state now (after a deploy action), unless git runs. */
+		const publishLocalNow = (): void => {
+			if (disposed || pluginCheck || gitRunning || declaring) return
+			try {
+				publish({ ...snapshot, ...localPass(currentConfig, { writeManifest: true }) })
+				lastLocalRefreshAt = now()
+			} catch (err) {
+				orca.log(`local state refresh failed: ${err instanceof Error ? err.message : String(err)}`)
+			}
+		}
+
+		/** Handoffs to other devices' secretaries; this device's bot is proposed by Deploy instead. */
 		const creationCards = async (input: { roleId: string; localOnly: boolean }): Promise<CardResult[]> => {
-			if (pluginCheck || disposed || declaring || sendingCards || !input || typeof input.localOnly !== 'boolean') throw new Error('Creation cards are inactive or another operation is in progress')
+			if (pluginCheck || disposed || declaring || sendingCards || deploying || !input || typeof input.localOnly !== 'boolean') throw new Error('Creation cards are inactive or another operation is in progress')
+			if (input.localOnly) throw new Error('For this device, press Deploy to this device on the role card.')
 			sendingCards = true
 			try {
 				const cfg = await loadConfig()
 				if (!isActive(cfg) || disposed || gitRunning) throw new Error('Creation cards are inactive or sync is in progress')
 				const role = cfg.roles.find((r) => r.id === input.roleId)
-				if (!role?.desiredOn?.length || (input.localOnly && !role.desiredOn.includes(cfg.hostTag))) throw new Error('Role is not targeted here')
+				if (!role?.desiredOn?.some((tag) => tag !== cfg.hostTag)) throw new Error('No other device is targeted by this role')
 				const fleet = readFleetFile(cfg.repoDir)
 				if (fleet.error) throw new Error(fleet.error)
-				const ownership = ownershipFor(cfg, manifestReader(cfg.repoDir))
-				const localState = linkInspector({ orcaRoot, repoDir: cfg.repoDir, ...ownership })
 				return await sendCreationCards({
-					cfg, role, hosts: targetHosts(cfg, fleet.fleet), localOnly: input.localOnly,
-					localPresent: localState.mounts.some((m) => m.role === role.id),
+					cfg, role, hosts: targetHosts(cfg, fleet.fleet), localOnly: false, skipLocal: true, localPresent: false,
 					excluded: (host, name) => makeIsExcluded(host === cfg.hostTag ? cfg.excludeBots : fleet.fleet?.hosts[host]?.excludeBots ?? [])(name),
 					cli: deps.orcaCli ?? runOrcaCli, active: () => !disposed && currentConfig === cfg && !gitRunning
 				})
 			} finally { sendingCards = false }
+		}
+
+		/**
+		 * Deploy: propose a bot of `roleId` for this device. Writes the proposal for propose-bot.mjs, then
+		 * hands this device's secretary the command that shows the owner Orca's Create bot card; without
+		 * a configured route the owner runs that command from a bot's chat. Pressing again while a
+		 * proposal waits sends nothing (`resend` sends a new one after RESEND_AFTER_MS). Orca creates the
+		 * bot only when the owner accepts the card; the local pass then links it and settles the proposal.
+		 */
+		const deployRole = async (input: { roleId: string; resend?: boolean } | undefined): Promise<DeployResult> => {
+			if (pluginCheck || disposed) return { status: 'error', message: pluginCheck ? PLUGIN_CHECK_MESSAGE : 'The plugin is stopping' }
+			if (!input || typeof input.roleId !== 'string') return { status: 'error', message: 'Expected a role ID' }
+			if (deploying || sendingCards || declaring) return { status: 'error', message: 'Another deploy or handoff is running; try again in a moment.' }
+			deploying = true
+			try {
+				const cfg = await loadConfig()
+				const inactive = inactiveReason(cfg)
+				if (inactive) return { status: 'error', message: inactive }
+				if (gitRunning || declaring) return { status: 'error', message: 'Sync in progress; try again in a moment.' }
+				const role = cfg.roles.find((r) => r.id === input.roleId)
+				if (!role) return { status: 'error', message: `No role ${input.roleId} is configured.` }
+				const ownership = ownershipFor(cfg, manifestReader(cfg.repoDir))
+				const instance = linkInspector({ orcaRoot, repoDir: cfg.repoDir, ...ownership }).mounts.find((m) => m.role === role.id)
+				if (instance) {
+					removeOffer(offerDir, role.id)
+					return { status: 'present', message: `${instance.botName} already runs this role here${instance.healthy ? '.' : '; press Repair Links to link it.'}` }
+				}
+				const excluded = makeIsExcluded(cfg.excludeBots)
+				if (excluded(role.id) || excluded(role.label)) return { status: 'error', message: 'This role is excluded on this device (Bots Excluded on This Device).' }
+				const plan = deployProposal(role, cfg.hostTag, cfg.roles)
+				if ('problem' in plan) return { status: 'error', message: plan.problem }
+				const { proposal } = plan
+				const roleDir = roleDirState(cfg.repoDir, role.id)
+				const blocker = deployBlocker({
+					name: proposal.name,
+					hostTag: cfg.hostTag,
+					localBotNames: listBots(orcaRoot).map((b) => b.botName),
+					excludedName: excluded(proposal.name),
+					owner: ownership.ownershipOf?.({ id: null, botName: proposal.name, role: role.id }).device ?? cfg.hostTag,
+					roleDir,
+					pullOnly: cfg.pullOnly
+				})
+				if (blocker) return { status: 'error', message: blocker }
+				const existing = readOffer(offerDir, role.id)
+				if (existing && existing.hostTag === cfg.hostTag && now() - existing.createdAt <= OFFER_TTL_MS) {
+					const age = now() - existing.createdAt
+					const command = proposeCommand(proposeScript, role.id, existing.token)
+					const withCommand = command ? { command } : {}
+					if (!input.resend) {
+						const where = existing.via === 'secretary' ? `Look for the card in ${existing.deliveredTo ?? 'the secretary'}'s chat.` : "Run the command from a bot's chat on this device."
+						return { status: 'pending', message: `${existing.name} was proposed ${ago(age)}; nothing was sent again. ${where}`, ...withCommand }
+					}
+					// Only a handoff that may still reach the owner's chat waits before going out again.
+					const answered = readOfferResult(offerDir, role.id, existing.token)
+					if (existing.via === 'secretary' && answered?.offered !== false && age < RESEND_AFTER_MS) {
+						return { status: 'pending', message: `${existing.name} was proposed ${ago(age)}. Wait ${Math.ceil((RESEND_AFTER_MS - age) / 1000)} s before sending it again, or look for the card in the chat.`, ...withCommand }
+					}
+				}
+				const installError = installProposeScript()
+				if (installError) return { status: 'error', message: `Could not copy propose-bot.mjs to ${proposeScript}: ${installError}` }
+				const offer: Offer = { version: 1, ...proposal, hostTag: cfg.hostTag, token: newToken(), createdAt: now(), via: 'manual' }
+				const command = proposeCommand(proposeScript, role.id, offer.token)
+				if (!command) return { status: 'error', message: `No command can name ${proposeScript} safely in every shell (it holds one of " $ \` % !).` }
+				if (roleDir === 'missing') createRoleDir(cfg.repoDir, role.id)
+				writeOffer(offerDir, offer)
+				sendingCards = true
+				const handoff = await sendDeployHandoff({
+					cfg,
+					name: offer.name,
+					body: deployBody(role.id, cfg.hostTag, command),
+					cli: deps.orcaCli ?? runOrcaCli,
+					active: () => !disposed && currentConfig === cfg && !gitRunning
+				})
+				if (handoff.status === 'exists') {
+					removeOffer(offerDir, role.id)
+					return { status: 'error', message: handoff.message }
+				}
+				if (handoff.status === 'delivered') writeOffer(offerDir, { ...offer, via: 'secretary', ...(handoff.to ? { deliveredTo: handoff.to } : {}) })
+				orca.log(`deploy of ${role.id} proposed as ${offer.name} (${handoff.status === 'delivered' ? `handed to ${handoff.to ?? 'the secretary'}` : 'waiting for the command to be run'})`)
+				return handoff.status === 'delivered'
+					? { status: 'proposed', message: handoff.message, command }
+					: { status: 'manual', message: `${handoff.message} Run the command below from a bot's chat on this device (for example your secretary's) to show the card.`, command }
+			} catch (err) {
+				return { status: 'error', message: redactCredentials(err instanceof Error ? err.message : String(err)) }
+			} finally {
+				deploying = false
+				sendingCards = false
+				publishLocalNow()
+			}
+		}
+
+		const cancelDeploy = async (input: { roleId: string } | undefined): Promise<DeployResult> => {
+			if (pluginCheck || disposed || !input || typeof input.roleId !== 'string') return { status: 'error', message: 'Expected a role ID' }
+			if (deploying) return { status: 'error', message: 'A deploy is being sent; try again in a moment.' }
+			try {
+				const had = readOffer(offerDir, input.roleId)
+				removeOffer(offerDir, input.roleId)
+				return {
+					status: 'cancelled',
+					message: had ? 'Withdrawn: the handed-over command now does nothing. If a card is already in the chat, dismiss it there.' : 'Nothing was pending.'
+				}
+			} catch (err) {
+				return { status: 'error', message: err instanceof Error ? err.message : String(err) }
+			} finally {
+				publishLocalNow()
+			}
 		}
 
 		/** What `sync.now` answers right away: the current state, marked running. */
@@ -829,6 +1126,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			orca.panels.handle('sync.mountLinks', async () => executeMountLinks()),
 			orca.panels.handle('sync.addRole', addRole),
 			orca.panels.handle('sync.creationCards', creationCards),
+			orca.panels.handle('sync.deployRole', deployRole),
+			orca.panels.handle('sync.cancelDeploy', cancelDeploy),
 			orca.panels.handle('sync.pruneLinks', async (input) => executePruneLinks(input?.dryRun === true)),
 			orca.commands.register('botContextSync.syncNow', async () => {
 				const { started } = startManualSync()
@@ -911,6 +1210,10 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			if (intervalHandle) {
 				clearInterval(intervalHandle)
 				intervalHandle = null
+			}
+			if (deployTimer) {
+				clearInterval(deployTimer)
+				deployTimer = null
 			}
 			if (persistHandle) {
 				clearTimeout(persistHandle)

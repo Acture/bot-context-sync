@@ -38,11 +38,14 @@ The **Bot Sync** panel shows this device (read from `~/.orca/.host`), the last s
 | `.host 正常` / `.host 缺失` | the `.host` file is in place / missing |
 | `HOST.md 待迁移` | a hand-edited legacy `HOST.md` is still there (see below) |
 | `待在本机创建` | this role targets the local device, but no matching local bot exists |
+| `待主人确认` | a **Deploy** proposal for this device waits for you to press Create bot (see below) |
 | `未配置` | the device has reported, but no bot is configured for this role |
 | `尚未上报` | the device has not written its manifest yet |
 | `名称后缀指向 …` | the bot's `@device` name suffix names another device than the one listing it |
 
-Bot folder names are hidden; turn on **Show folders** to see them.
+Bot folder names are hidden; turn on **Show folders** to see them. The local sync folder is folded under **Local folder** in Repository Status.
+
+A role with no bot on this device shows **Deploy to this device** on its card (see [Deploy a role to this device](#deploy-a-role-to-this-device)).
 
 Commands: **Bot Context Sync: Sync Now**, **Repair Shared Links & .host**, **Remove Stale Shared Links**.
 
@@ -86,12 +89,12 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
 
 Plugin settings override `fleet.json`: a setting that is set (non-empty) wins, and `pullOnly` is on when either the setting or the device's entry turns it on. A `fleet.json` that cannot be parsed is ignored and reported under Mount Warnings. The file is read from the local clone, so a change reaches each computer with its next sync.
 
-## Declare a role and request creation offers
+## Declare a role and deploy it
 
 1. On a writable device with an initialized shared clone and no local `roles` override, open **Add Role**. Enter a cross-platform ID, a label, one or more keywords, and a one-line purpose. `watches`, `does`, `reports`, and per-device default agent IDs are optional metadata. Hosts from the configured device list, `fleet.json` devices/hosts, and this device are selectable; known pull-only hosts are not selected by default. Set `pullOnly` per device in the shared fleet if other devices should know about it.
 2. **Declare & Sync** writes `fleet.json` and initializes only absent rules, targeted memory, log README and skills README files. It publishes a single scoped commit, not the normal sync batch. Any staged change, dirty `fleet.json`, diverged checkout, existing role ID, or unsafe path stops the operation. Run **Sync Now** first if the clone has no upstream yet. Unrelated unstaged files stay untouched. If transport fails after the local commit, retry the unchanged form; it verifies the existing commit and sends exactly that commit. If the remote changed in the meantime, inspect and reconcile the local declaration manually; regular sync will not automatically rebase a divergent pending declaration.
-3. After a pull, missing targeted local roles show **待在本机创建**, with one aggregate notification for newly missing roles. Notifications are remembered across worker reloads. **Ask local secretary** requests a handoff for this device; **Send to missing targets** checks the reachable bot roster for each target and requests only missing roles. Neither action creates a bot. **Delivered** means the secretary got a handoff, not that a card is already visible or a bot was created. Offline targets can pull later and act locally; configuration/permission errors require attention. When delivery is unconfirmed, check the secretary chat before trying again.
-4. To enable handoffs, configure **Creation Card Sender Terminal** to the live `term_…` handle of your own dedicated local Orca terminal (for example, print `$ORCA_TERMINAL_HANDLE` in that terminal) and **Creation Card Routes** to local settings JSON. This is explicit sender authorization, not a search for a pane to speak as. Use the bot ID from `orca bot list --json`; for a paired Orca server use the saved server selector shown by Orca. For example, from Mac:
+3. After a pull, missing targeted local roles show **待在本机创建**, with one aggregate notification for newly missing roles. Notifications are remembered across worker reloads. On this device, press **Deploy to this device** on the role card (next section). For the other targeted devices, **Send to missing targets** checks the reachable bot roster for each target and requests only missing roles. It does not create a bot. **Delivered** means the secretary got a handoff, not that a card is already visible or a bot was created. Offline targets can pull later and deploy locally; configuration/permission errors require attention. When delivery is unconfirmed, check the secretary chat before trying again.
+4. To enable handoffs (and one-click Deploy), configure **Creation Card Sender Terminal** to the live `term_…` handle of your own dedicated local Orca terminal (for example, print `$ORCA_TERMINAL_HANDLE` in that terminal) and **Creation Card Routes** to local settings JSON. This is explicit sender authorization, not a search for a pane to speak as. Use the bot ID from `orca bot list --json`; for a paired Orca server use the saved server selector shown by Orca. For example, from Mac:
 
    ```json
    {
@@ -104,6 +107,32 @@ Plugin settings override `fleet.json`: a setting that is set (non-empty) wins, a
    These settings are not shared. Each device omits `server` for its own local route and sets its own sender. No paired-client or SSH route is guessed. If `orca` is not available to the worker or Orca cannot authorize the sender or remote bot, copy the offer command and run it **from the receiving secretary's bot chat**, or ask that secretary to run it. The documented `bot create --offer` command creates nothing until an owner accepts the card. The handoff uses only a strict role ID, device tag, and fixed purpose; free-text fleet metadata is not put into agent prompts. Review the declaration and edit the offer if needed. Orca's offer CLI does not select an agent, so `defaultAgentByHost` is advisory; set the agent in Orca rather than relying on the handoff.
 
 The plugin still uses its existing `trusted-worker` approval (settings, storage and notifications); there are no new host API capabilities or contributed commands. The explicitly clicked handoff uses the official CLI and the configured terminal, subject to Orca's own routing and permissions.
+
+## Deploy a role to this device
+
+Every configured role that has no bot on this device shows **Deploy to this device** on its card, with the name it proposes: `<persona>@<device>`, after the role's label (for example `Analyst@mac`), or after the role ID when a name after the label would not map back to the role (the label contains `@`, is too long for Orca's 64-character names, or another role would claim it).
+
+1. **Deploy to this device** writes the proposal to `~/.orca/scripts/bot-context-sync/offers/`: the name, and the SOUL lines from the role declaration (`purpose`, `watches`, `does`, `reports`; a role declared without a purpose gets a fixed first line that names it). On a writable device it also creates the role's folder in the shared repository when it is missing.
+2. With **Creation Card Routes** and **Creation Card Sender Terminal** set for this device, the plugin hands this device's secretary one fixed command, in a new chat:
+
+   ```sh
+   node "<home>/.orca/scripts/bot-context-sync/propose-bot.mjs" <role-id> <token>
+   ```
+
+   Without a route, the role card shows that command; paste it into any bot's chat on this device, for example your secretary's. The secretary runs it from its own chat. The script passes the proposal to Orca's `orca bot create --offer` as plain arguments (no shell), so the declaration's text never becomes a command or an instruction to the secretary.
+3. Orca shows you a **Create bot** card in that chat. Nothing is created until you press Create bot; you can edit the card first. Keep the name, or keep the role's label or a keyword in it, so the bot belongs to the role.
+4. As soon as the bot exists, the plugin links `shared` (a junction on Windows, a symlink elsewhere) and writes `.host`, as for any local role bot, and the role card shows the new bot with its status. A notification says whether linking worked. If it failed (for example a real `shared` folder is already there), the bot is listed with `共享缺失` and the reason is under Mount Warnings; fix it and press **Repair Links**.
+
+While a proposal waits, the local row shows `待主人确认` and the card tells where it is: handed to the secretary, waiting for the command, card shown, or refused by Orca (for example because the name is taken). Pressing Deploy again sends nothing. **Resend offer** (or **Try again** after a refusal) makes a new proposal, and the older command then does nothing; a proposal handed to the secretary is sent again only after two minutes. **Cancel** withdraws the proposal; a card already shown stays in the chat until you dismiss it. A proposal that no bot of its role answered within a day is dropped.
+
+Instead of a Deploy button the card says why, when a bot with the proposed name already exists here but is not this role's bot (excluded, or counted as another device's), when the name matches **Bots Excluded on This Device**, or on a pull-only device that has not pulled the role's folder yet. When Orca already lists a bot with the proposed name, Deploy says so and proposes nothing. A role excluded on this device shows no Deploy at all.
+
+Known limits:
+
+- Orca's plugin API cannot create a bot, and Orca lets only a bot propose one, from its own chat (`orca bot create --offer` answers "Run this from a bot's chat" anywhere else). Creating a bot always takes your Create bot press; the plugin never bypasses it.
+- One-click Deploy needs a local secretary route and a live sender terminal. The secretary needs `node` and `orca` in its shell.
+- Orca's offer does not choose the agent, so `defaultAgentByHost` stays advisory.
+- The plugin finds the new bot in `~/.orca/bots`, as it finds every bot.
 
 ## Settings
 

@@ -156,3 +156,78 @@ test('Add Role defaults to writable devices and sends nothing until the explicit
 	assert.deepEqual(view.refusals, [])
 	await view.unmount()
 })
+
+test('Deploy proposes the bot from the role card, follows the proposal, and keeps paths folded away', async () => {
+	const command = 'node "C:/Users/you/.orca/scripts/bot-context-sync/propose-bot.mjs" analyst 0123456789abcdef0123456789abcdef'
+	const base: SyncSnapshot = {
+		hostTag: 'mac', repoDir: 'C:\\Users\\you\\.orca\\shared-sync', pullOnly: false, intervalSeconds: 300, outcome: 'synced', lastSyncAt: null,
+		commitSha: 'abc1234', message: 'Up to date', conflicts: [], mounts: [], mountErrors: [], running: false,
+		thisDevice: { hostTag: 'mac', label: '', source: '.host' },
+		roles: [
+			{
+				role: 'analyst', label: 'Analyst', targets: ['mac'],
+				deploy: { name: 'Analyst@mac', state: 'available' },
+				rows: [{ device: 'mac', botName: '', thisDevice: true, words: ['本机', '待在本机创建'], tone: 'pending' }]
+			},
+			{
+				role: 'scout', label: 'Scout', targets: ['mac', 'ejlo'],
+				deploy: { name: 'Scout@mac', state: 'unavailable', message: 'The shared role folder is not on this device yet.' },
+				rows: [{ device: 'mac', botName: '', thisDevice: true, words: ['本机', '待在本机创建'], tone: 'pending' }]
+			}
+		]
+	}
+	const pending: SyncSnapshot = {
+		...base,
+		roles: [{
+			...base.roles![0],
+			deploy: { name: 'Analyst@mac', state: 'pending', since: 1_795_860_000_000, via: 'secretary', command, message: 'Handed to Mac secretary; it shows you the card in its chat.' },
+			rows: [{ device: 'mac', botName: '', thisDevice: true, words: ['本机', '待主人确认'], tone: 'pending' }]
+		}]
+	}
+	const asked: unknown[] = []
+	const view = await mount(panel, { host: mockHost({ requests: {
+		'sync.status': () => base,
+		'sync.deployRole': (input) => {
+			asked.push(['deploy', input])
+			return { status: 'proposed', message: 'Handed to Mac secretary.', command }
+		},
+		'sync.cancelDeploy': (input) => {
+			asked.push(['cancel', input])
+			return { status: 'cancelled', message: 'Withdrawn.' }
+		}
+	} }) })
+	// Paths stay folded: the shared folder sits behind "Local folder".
+	assert.equal(view.find({ text: 'C:\\Users\\you\\.orca\\shared-sync' }), null)
+	assert.ok(view.find({ label: 'Local folder' }))
+	await view.toggle({ label: 'Local folder' })
+	assert.ok(view.find({ text: 'C:\\Users\\you\\.orca\\shared-sync' }))
+	await view.toggle({ label: 'Local folder' })
+	assert.ok(view.find({ text: 'Proposes Analyst@mac on an Orca card; nothing is created until you press Create bot.' }))
+	assert.ok(view.find({ text: 'The shared role folder is not on this device yet.' }))
+	assert.equal(view.findAll({ text: 'Deploy to this device' }).length, 1, 'no Deploy where it is unavailable')
+	// Other devices are only asked from roles that target one.
+	assert.equal(view.findAll({ text: 'Send to missing targets' }).length, 1)
+
+	await view.press({ text: 'Deploy to this device' })
+	assert.deepEqual(asked, [['deploy', { roleId: 'analyst' }]])
+	await view.post('sync.stateChanged', pending)
+	assert.equal(view.find({ label: 'mac' })?.props.description, '本机 · 待主人确认')
+	assert.ok(view.find({ text: 'Handed to Mac secretary; it shows you the card in its chat.' }))
+	assert.equal(view.find({ text: 'Deploy to this device' }), null)
+	// Handed to the secretary: the command is there, folded.
+	assert.ok(view.find({ label: 'Command' }))
+	assert.equal(view.find({ label: "Run this from a bot's chat on this device" }), null)
+
+	await view.press({ text: 'Resend offer' })
+	await view.press({ text: 'Cancel' })
+	assert.deepEqual(asked.slice(1), [['deploy', { roleId: 'analyst', resend: true }], ['cancel', { roleId: 'analyst' }]])
+	assert.ok(view.find({ text: 'Withdrawn.' }))
+
+	// Without a route the owner runs the command: it is shown open.
+	await view.post('sync.stateChanged', { ...pending, roles: [{ ...pending.roles![0], deploy: { ...pending.roles![0].deploy!, via: 'manual' } }] })
+	assert.equal(view.valueOf({ label: "Run this from a bot's chat on this device" }), command)
+	assert.deepEqual(view.errors, [])
+	assert.deepEqual(view.warnings, [])
+	assert.deepEqual(view.refusals, [])
+	await view.unmount()
+})

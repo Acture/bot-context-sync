@@ -5,6 +5,7 @@ import {
 	Card,
 	Checkbox,
 	Code,
+	Collapsible,
 	EmptyState,
 	Heading,
 	Input,
@@ -21,7 +22,17 @@ import {
 	Textarea,
 	type PanelContext
 } from 'orca'
-import type { CardResult, DeclarationResult, RoleGroup, RosterRow, SyncOutcome, SyncSnapshot, TargetHost } from './protocol.ts'
+import type {
+	CardResult,
+	DeclarationResult,
+	DeployInfo,
+	DeployResult,
+	RoleGroup,
+	RosterRow,
+	SyncOutcome,
+	SyncSnapshot,
+	TargetHost
+} from './protocol.ts'
 
 const snapshot = atom<SyncSnapshot | null>('snapshot', null)
 const busy = atom('busy', false)
@@ -30,6 +41,8 @@ const showFolders = atom('showFolders', false)
 const addOpen = atom('addRole.open', false)
 const addResult = atom<DeclarationResult | null>('addRole.result', null)
 const cardResults = atom<{ roleId: string; results: CardResult[] } | null>('creationCards.results', null)
+/** The last Deploy, Resend or Cancel answer per role. */
+const deployOutcomes = atom<Record<string, DeployResult>>('deploy.outcomes', {})
 const fields = [
 	{ key: 'roleId', label: 'Role ID', maxLength: 64 },
 	{ key: 'label', label: 'Label', maxLength: 120 },
@@ -70,26 +83,86 @@ async function submitRole(): Promise<void> {
 	} finally { set(busy, false) }
 }
 
-async function requestCards(roleId: string, localOnly: boolean): Promise<void> {
+/** Handoffs to the other targeted devices; this device uses Deploy. */
+async function requestCards(roleId: string): Promise<void> {
 	set(busy, true)
 	set(actionError, null)
 	set(cardResults, null)
 	try {
-		const results = await plugin.request('sync.creationCards', { roleId, localOnly }, { timeoutMs: 60_000 })
+		const results = await plugin.request('sync.creationCards', { roleId, localOnly: false }, { timeoutMs: 60_000 })
 		set(cardResults, { roleId, results })
 	} catch (err) {
 		set(actionError, err instanceof Error ? err.message : String(err))
 	} finally { set(busy, false) }
 }
 
-function AddRole({ hosts, disabled }: { hosts: TargetHost[]; disabled: boolean }) {
+async function deployAction(roleId: string, run: () => Promise<DeployResult>): Promise<void> {
+	set(busy, true)
+	set(actionError, null)
+	try {
+		const result = await run()
+		set(deployOutcomes, { ...read(deployOutcomes), [roleId]: result })
+	} catch (err) {
+		set(deployOutcomes, { ...read(deployOutcomes), [roleId]: { status: 'error', message: err instanceof Error ? err.message : String(err) } })
+	} finally { set(busy, false) }
+}
+
+const requestDeploy = (roleId: string, resend: boolean): Promise<void> =>
+	deployAction(roleId, () => plugin.request('sync.deployRole', resend ? { roleId, resend } : { roleId }, { timeoutMs: 90_000 }))
+
+const cancelDeploy = (roleId: string): Promise<void> =>
+	deployAction(roleId, () => plugin.request('sync.cancelDeploy', { roleId }))
+
+function deployTone(state: DeployInfo['state']): 'neutral' | 'success' | 'warning' | 'danger' {
+	return state === 'refused' ? 'danger' : state === 'offered' ? 'success' : state === 'pending' ? 'warning' : 'neutral'
+}
+
+function outcomeTone(status: DeployResult['status']): 'success' | 'warning' | 'danger' {
+	return status === 'error' ? 'danger' : status === 'manual' || status === 'pending' ? 'warning' : 'success'
+}
+
+/** Deploy for a role with no bot on this device: propose it, then follow the proposal until the bot exists. */
+function DeployControls({ roleId, deploy, disabled }: { roleId: string; deploy: DeployInfo; disabled: boolean }) {
+	const outcome = read(deployOutcomes)[roleId]
+	const waiting = deploy.state === 'pending' || deploy.state === 'offered' || deploy.state === 'refused'
+	return (
+		<Stack gap="xs">
+			{deploy.state === 'available' ? (
+				<Text size="xs" muted>{`Proposes ${deploy.name} on an Orca card; nothing is created until you press Create bot.`}</Text>
+			) : null}
+			{deploy.message ? <Text size="xs" muted={deploy.state === 'unavailable'} tone={deployTone(deploy.state)}>{deploy.message}</Text> : null}
+			{waiting && deploy.since ? (
+				<Text size="xs" muted>
+					{`${deploy.name} proposed `}
+					<RelativeTime at={deploy.since} />
+				</Text>
+			) : null}
+			{outcome && outcome.status !== 'proposed' ? <Text size="xs" tone={outcomeTone(outcome.status)}>{outcome.message}</Text> : null}
+			{deploy.state === 'available' || waiting ? (
+				<Row gap="xs" wrap>
+					{deploy.state === 'available' ? <Button icon="rocket" disabled={disabled} onPress={() => requestDeploy(roleId, false)}>Deploy to this device</Button> : null}
+					{waiting ? <Button variant="outline" icon="refresh" disabled={disabled} onPress={() => requestDeploy(roleId, true)}>{deploy.state === 'refused' ? 'Try again' : 'Resend offer'}</Button> : null}
+					{waiting ? <Button variant="ghost" disabled={disabled} onPress={() => cancelDeploy(roleId)}>Cancel</Button> : null}
+				</Row>
+			) : null}
+			{deploy.command ? (
+				// Keyed by route, so a proposal waiting for the owner to run it opens even if a handed-over one was shown.
+				<Collapsible key={deploy.via ?? 'none'} title="Command" description="Run it from a bot's chat on this device" defaultOpen={deploy.via === 'manual'}>
+					<Textarea label="Run this from a bot's chat on this device" value={deploy.command} rows={2} />
+				</Collapsible>
+			) : null}
+		</Stack>
+	)
+}
+
+function AddRole({ hosts, hostTag, disabled }: { hosts: TargetHost[]; hostTag: string; disabled: boolean }) {
 	const form = read(draft)
 	const chosen = read(targets)
 	const byHost = read(agents)
 	const result = read(addResult)
 	const synced = result?.status === 'synced'
 	return (
-		<Card title="Add Role" description="Declare shared context and target devices. This does not create bots or send offers.">
+		<Card title="Add Role" description="Declare shared context and target devices. This does not create bots or send offers; Deploy on the role card proposes this device's bot.">
 			<Stack gap="sm">
 				{fields.map(({ key, label, maxLength }) => (
 					<Input key={key} label={label} maxLength={maxLength} disabled={disabled || synced} value={form[key]} onChange={(value) => set(draft, { ...read(draft), [key]: value })} />
@@ -106,7 +179,7 @@ function AddRole({ hosts, disabled }: { hosts: TargetHost[]; disabled: boolean }
 				{result ? <Text tone={synced ? 'success' : result.status === 'local' ? 'warning' : 'danger'}>{result.message}</Text> : null}
 				<Row gap="xs" wrap>
 					{!synced ? <Button disabled={disabled} onPress={submitRole}>{result?.status === 'local' ? 'Retry unchanged declaration' : 'Declare & Sync'}</Button> : null}
-					{synced && chosen.length ? <Button disabled={disabled} onPress={() => requestCards(form.roleId.trim(), false)}>Send to missing targets</Button> : null}
+					{synced && chosen.some((tag) => tag !== hostTag) ? <Button disabled={disabled} onPress={() => requestCards(form.roleId.trim())}>Send to missing targets</Button> : null}
 					<Button variant="outline" disabled={disabled} onPress={() => set(addOpen, false)}>{synced ? 'Close' : 'Cancel'}</Button>
 				</Row>
 			</Stack>
@@ -262,8 +335,8 @@ export default function Panel() {
 			</Row>
 
 			{errText ? <Text tone="danger">{errText}</Text> : null}
-			{showingAdd && state.addRoleHosts?.length ? <AddRole hosts={state.addRoleHosts} disabled={isBusy || state.running} /> : null}
-			{deliveries ? <Card title={`Creation handoffs: ${deliveries.roleId}`} description="Delivered means the handoff reached a secretary, not that a bot exists.">
+			{showingAdd && state.addRoleHosts?.length ? <AddRole hosts={state.addRoleHosts} hostTag={device.hostTag} disabled={isBusy || state.running} /> : null}
+			{deliveries ? <Card title={`Creation handoffs: ${deliveries.roleId}`} description="Delivered means the handoff reached a secretary, not that a bot exists. This device uses Deploy on the role card.">
 				<List label="Dispatch results">
 					{deliveries.results.map((r) => <ListItem key={r.host} title={`${r.host} · ${r.status}`} description={r.message} />)}
 				</List>
@@ -285,12 +358,9 @@ export default function Panel() {
 						</Text>
 						<Code>{state.commitSha ?? 'none'}</Code>
 					</Row>
-					<Row justify="between">
-						<Text muted size="xs">
-							Folder
-						</Text>
+					<Collapsible title="Local folder">
 						<Code>{state.repoDir}</Code>
-					</Row>
+					</Collapsible>
 				</Stack>
 			</Card>
 
@@ -359,13 +429,12 @@ export default function Panel() {
 								/>
 							))}
 						</List>
-						{group.targets?.length ? <Stack gap="xs">
+						{group.deploy ? <DeployControls roleId={group.role} deploy={group.deploy} disabled={isBusy || state.running} /> : null}
+						{group.targets?.some((tag) => tag !== device.hostTag) ? (
 							<Row gap="xs" wrap>
-								{group.offerCommand ? <Button variant="outline" disabled={isBusy || state.running} onPress={() => requestCards(group.role, true)}>Ask local secretary</Button> : null}
-								<Button variant="outline" disabled={isBusy || state.running} onPress={() => requestCards(group.role, false)}>Send to missing targets</Button>
+								<Button variant="outline" disabled={isBusy || state.running} onPress={() => requestCards(group.role)}>Send to missing targets</Button>
 							</Row>
-							{group.offerCommand ? <Textarea label="Copy this command into your local secretary chat" value={group.offerCommand} rows={2} /> : null}
-						</Stack> : null}
+						) : null}
 					</Card>
 				))
 			)}
