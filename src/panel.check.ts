@@ -61,6 +61,16 @@ const baseSnapshot: SyncSnapshot = {
 }
 
 export default defineCheck({
+	partition: {
+		requests: {
+			'sync.status': () => ({ ...baseSnapshot, failover: {
+				schemaVersion: 1, configurationId: 'a'.repeat(64), lifecycle: 'running', desiredRole: 'partition-standby', activeLeader: null, hostTag: 'desktop', priorityOrder: ['laptop', 'desktop'], role: 'partition-standby', enabled: true,
+				checkedAt: 1795860000000, staleAfterMs: 90_000, consecutiveFailures: 3,
+				peers: [{ hostTag: 'laptop', direct: 'unreachable', heartbeat: 'fresh' }], onlineCandidates: ['laptop', 'desktop'],
+				automationStatus: 'error', errors: ['Controlled automation update failed; check local CLI (bounded retry)']
+			} })
+		}
+	},
 	provisioning: {
 		requests: {
 			'sync.status': () => ({

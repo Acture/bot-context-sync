@@ -2,7 +2,7 @@
 	"manifestVersion": 2,
 	"id": "bot-context-sync",
 	"name": "Bot Context Sync",
-	"version": "0.0.2",
+	"version": "0.0.3",
 	"description": "Keeps a shared Git repository of bot context in sync across your computers, mounts each bot's role folder, marks every bot folder with the device it runs on, and offers a small MCP server for reading and writing that context.",
 	"license": "MIT",
 	"engines": {
@@ -67,9 +67,62 @@
 		],
 		"settings": [
 			{
+				"key": "failoverEnabled",
+				"title": "Enable Priority Failover",
+				"description": "Opt in to dual-channel peer checks, public heartbeats and local Slack message automation management. Disabled by default.",
+				"type": "boolean",
+				"default": false
+			},
+			{
+				"key": "priorityOrder",
+				"title": "Failover Priority Order",
+				"description": "Highest first, e.g. laptop, desktop. Unique host tags; only earlier peers are probed. ant and pull-only hosts never lead.",
+				"type": "string",
+				"default": ""
+			},
+			{
+				"key": "failoverAutomationPrefix",
+				"title": "Controlled Slack Automation Prefix",
+				"description": "Only local bot automations with this prefix and exclusively Slack message events (no schedule) are managed. Empty is refused.",
+				"type": "string",
+				"default": "Slack｜"
+			},
+			{
+				"key": "peerProbeIntervalSeconds",
+				"title": "Peer Probe Interval (seconds)",
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 3600,
+				"default": 30
+			},
+			{
+				"key": "failoverThreshold",
+				"title": "Consecutive Failed Probe Cycles",
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 100,
+				"default": 3
+			},
+			{
+				"key": "publicHeartbeatTtlSeconds",
+				"title": "Public Heartbeat TTL (seconds)",
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 86400,
+				"default": 180
+			},
+			{
+				"key": "peerHostMap",
+				"title": "Peer Address Overrides (local JSON)",
+				"description": "Optional mapping: {\"laptop\":{\"hostname\":\"laptop.example\",\"port\":6768}}. Otherwise match paired environment names to host tags. Addresses never enter shared heartbeat or MCP output.",
+				"type": "string",
+				"multiline": true,
+				"default": ""
+			},
+			{
 				"key": "repoUrl",
 				"title": "Shared Git Repository URL",
-				"description": "Private Git repository that holds the shared bot context (for example git@github.com:you/bot-context.git); it may be empty, and its default branch is used. Empty: the origin of an existing clone in the Local Sync Folder is used; with no clone the plugin stays idle and writes nothing.",
+				"description": "Private Git repository that holds the shared bot context (for example git@github.com:example-org/shared-context.git); it may be empty, and its default branch is used. Empty: the origin of an existing clone in the Local Sync Folder is used; with no clone the plugin stays idle and writes nothing.",
 				"type": "string",
 				"default": ""
 			},

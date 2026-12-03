@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import * as fs from 'node:fs'
 import type { HostTag, ProvisionFields } from './protocol.ts'
 import { windowsNameProblem } from './paths.ts'
+import { parseFailoverConfig, type FailoverConfig } from './failover.ts'
 
 /**
  * One persona/role: the folder `bots/<id>` in the shared repo, a label, and name keywords. With
@@ -13,7 +14,7 @@ export type RoleDef = { id: string; label: string; keywords: string[]; fleet?: b
 /** Devices shown as fixed rows, in order, and suffix aliases (`@alias` in a bot name → device). */
 export type DeviceConfig = { order: HostTag[]; aliases: Record<string, HostTag> }
 
-export type PluginConfig = {
+export type PluginConfig = FailoverConfig & {
 	/** Shared Git repository; empty means not set up yet (the plugin stays idle). */
 	repoUrl: string
 	repoDir: string
@@ -78,6 +79,7 @@ export function parseExcludeBots(raw: unknown): string[] {
 /** A device tag: lowercase letters, digits and `-`, at most 40 characters; `host` when nothing is left. */
 export function slugifyHostTag(text: string): HostTag {
 	const slug = text
+		.normalize('NFKC')
 		.toLowerCase()
 		.replace(/[^a-z0-9-]+/g, '-')
 		.replace(/-+/g, '-')
@@ -273,6 +275,7 @@ export function parseConfig(
 	const rawKey = str(raw.sshKeyPath).trim()
 	const { roles, error } = parseRoles(raw.roles)
 	return {
+		...parseFailoverConfig(raw),
 		repoUrl: str(raw.repoUrl).trim(),
 		// resolve() also drops a trailing separator, so `<repoDir>.sync.lock` lands next to the folder.
 		repoDir: path.resolve(expandHome(rawRepoDir, homeDir)),

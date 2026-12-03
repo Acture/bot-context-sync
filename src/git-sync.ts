@@ -2,12 +2,17 @@ import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { findSecretKind } from './config.ts'
+import { findSecretKind, slugifyHostTag } from './config.ts'
 import { redactCredentials, sparseExcludeLine, windowsPathProblem } from './paths.ts'
 import { syncDeclaration } from './declaration-git.ts'
+import { heartbeatTransaction, type HeartbeatRequest } from './heartbeat-git.ts'
+import { removeWithRetry, type CleanupDeps } from './git-cleanup.ts'
+import { excludedHost } from './failover.ts'
 import type { Declaration, HostTag, SyncOutcome } from './protocol.ts'
 
 export type SyncOptions = {
+	/** Isolated heartbeat transaction, sharing the ordinary sync lock. */
+	heartbeat?: HeartbeatRequest
 	repoUrl: string
 	repoDir: string
 	hostTag: HostTag
@@ -61,6 +66,7 @@ export function isInPushScope(file: string, hostTag: HostTag, rootLedgers: reado
 }
 
 export type SyncResult = {
+	heartbeats?: Record<string, unknown>
 	outcome: SyncOutcome
 	commitSha: string | null
 	message: string
@@ -361,12 +367,8 @@ function acquireLock(lockFile: string): LockResult {
 	}
 }
 
-function releaseLock(lockFile: string): void {
-	try {
-		fs.rmSync(lockFile, { force: true })
-	} catch {
-		// Ignore cleanup errors
-	}
+export async function releaseLock(lockFile: string, deps?: CleanupDeps): Promise<string[]> {
+	return await removeWithRetry(lockFile, false, deps) ? [] : ['Sync lock cleanup failed; lock remains and may block subsequent sync (cleanupWarning)']
 }
 
 /** Find any unresolved `.conflict-*.md` files left under `bots/`. */
@@ -710,8 +712,11 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		conflicts: listConflictFiles(repoDir),
 		lastSyncAt: Date.now(),
 		notes,
-		warnings: warnings.map(redactCredentials)
+		warnings
 	})
+	if (options.heartbeat && (options.heartbeat.hostTag !== options.hostTag || excludedHost(options) || excludedHost(options.heartbeat))) {
+		return result('error', 'Heartbeat publication forbidden or host identity mismatched')
+	}
 
 	try {
 		ensureGitConfig(gitConfigPath)
@@ -734,6 +739,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 	}
 
 	const lockFile = `${repoDir}.sync.lock`
+	if (options.heartbeat && !options.heartbeat.active()) return result('idle', 'Heartbeat operation cancelled')
 	const lock = acquireLock(lockFile)
 	if (!lock.ok) {
 		if (!lock.busy) {
@@ -755,6 +761,21 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		)
 
 	try {
+		if (options.heartbeat) {
+			const request = options.heartbeat
+			const explicitEnv = { ...env }
+			for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete explicitEnv[key]
+			const call = async (args: string[], index?: string): Promise<string> => {
+				if (!request.active()) throw new Error('Heartbeat operation cancelled')
+				return (await runGit(gitBinary, ['-C', repoDir, ...args], index ? { ...explicitEnv, GIT_INDEX_FILE: index } : explicitEnv, { timeout: 15_000, maxBuffer: 64 * 1024 })).stdout
+			}
+			try {
+				const origin = (await call(['config', '--get', 'remote.origin.url'])).trim()
+				if (normalizeRepoUrl(origin) !== normalizeRepoUrl(options.repoUrl)) throw new Error('origin does not match configured repository')
+				const heartbeats = await heartbeatTransaction(repoDir, { ...request, pullOnly: options.pullOnly || request.pullOnly, onCleanupWarning: (warning) => warnings.push(warning) }, call)
+				return { ...result('synced', 'Heartbeat transaction completed'), heartbeats }
+			} catch { return result('error', 'Heartbeat Git transaction failed; remote state or publication unconfirmed') }
+		}
 		if (options.declaration) {
 			if (options.pullOnly) return result('error', 'Add Role is not available in pull-only mode')
 			let declarationCommitted = false
@@ -1306,7 +1327,8 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 	} catch (err) {
 		return result('error', errorText(err), await headSha())
 	} finally {
-		releaseLock(lockFile)
+		warnings.push(...await releaseLock(lockFile, options.heartbeat?.cleanup))
+		warnings.splice(0, warnings.length, ...warnings.map(redactCredentials))
 	}
 }
 
@@ -1315,7 +1337,7 @@ export async function runGitSync(options: SyncOptions): Promise<SyncResult> {
 	const key = path.resolve(options.repoDir)
 	const existing = activeSyncs.get(key)
 	if (existing) {
-		if (options.declaration) return { outcome: 'idle', commitSha: null, message: 'Sync already in progress; retry Add Role after it finishes', conflicts: [], lastSyncAt: Date.now() }
+		if (options.declaration || options.heartbeat) return { outcome: 'idle', commitSha: null, message: 'Sync already in progress; retry after it finishes', conflicts: [], lastSyncAt: Date.now() }
 		return existing
 	}
 	const promise = performGitSync(options).finally(() => {

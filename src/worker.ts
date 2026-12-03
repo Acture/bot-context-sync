@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto'
 import * as os from 'node:os'
+import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseConfig, type PluginConfig } from './config.ts'
+import { createFailoverController, failoverConfigurationId, probePeer, type FailoverDeps, type FailoverState } from './failover.ts'
+import { failoverStatePath, writeFailoverState } from './failover-state.ts'
 import { readFleetFile, resolveConfig, targetHosts } from './fleet.ts'
 import { offerCommand, runOrcaCli, sendCreationCards, type OrcaCli } from './cards.ts'
 import { parseDeclaration } from './provision.ts'
@@ -49,6 +52,10 @@ export const NO_REPO_MESSAGE = 'Set a shared repository URL in Settings → Bot 
 export const PLUGIN_CHECK_MESSAGE = 'Inactive under orca plugin check: no git, no file changes'
 
 export type WorkerDeps = {
+	probePeer?: FailoverDeps['probe']
+	writeFailoverState?: typeof writeFailoverState
+	/** Injectable timer for deterministic lifecycle checks. */
+	setFailoverInterval?: (callback: () => void, ms: number) => () => void
 	runSync?: (options: SyncOptions) => Promise<SyncResult>
 	orcaCli?: OrcaCli
 	mountLinks?: (
@@ -100,6 +107,7 @@ function statusBarProps(snapshot: SyncSnapshot): {
 	tooltip: string
 } {
 	const modeSuffix = snapshot.pullOnly ? ' (RO)' : ''
+	const failover = snapshot.failover
 	let icon: StatusBarIcon = 'refresh'
 	let tone: StatusBarTone = 'neutral'
 	let label: string = snapshot.hostTag
@@ -131,10 +139,10 @@ function statusBarProps(snapshot: SyncSnapshot): {
 
 	return {
 		id: 'sync-status',
-		text: `Sync: ${label}${modeSuffix}`,
+		text: `Sync: ${label}${modeSuffix}${failover?.enabled ? ` · ${failover.activeLeader ? `active ${failover.activeLeader}` : `desired ${failover.desiredRole}`}${failover.errors.length ? ' !' : ''}` : ''}`,
 		icon,
 		tone,
-		tooltip: `${snapshot.message} — click to sync now`
+		tooltip: `${snapshot.message}${failover?.enabled ? ` · ${failover.automationStatus}${failover.errors.length ? `: ${failover.errors.join('; ')}` : ''}` : ''} — click to sync now`
 	}
 }
 
@@ -177,7 +185,7 @@ function savedSnapshotFields(saved: unknown): Partial<SyncSnapshot> {
 	if (!saved || typeof saved !== 'object') {
 		return {}
 	}
-	const { repoUrl: _repoUrl, syncOnAgentDone: _syncOnAgentDone, ...rest } = saved as Partial<SyncSnapshot>
+	const { repoUrl: _repoUrl, syncOnAgentDone: _syncOnAgentDone, failover: _failover, ...rest } = saved as Partial<SyncSnapshot>
 	return rest
 }
 
@@ -186,18 +194,29 @@ function yieldToEventLoop(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve))
 }
 
-let activeCleanup: (() => void) | null = null
+let activeCleanup: (() => Promise<void>) | null = null
+let cleanupBarrier: Promise<void> = Promise.resolve()
 
 export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerApi) => void {
 	return function activateWorker(orca: OrcaWorkerApi): void {
-		activeCleanup?.()
+		void activeCleanup?.()
+		const previousCleanup = cleanupBarrier
 
 		const platform = deps.platform ?? process.platform
 		const hostname = deps.hostname ?? os.hostname()
 		const homeDir = deps.homeDir ?? os.homedir()
 		const orcaRoot = deps.orcaRoot ?? path.join(homeDir, '.orca')
 		const now = deps.now ?? Date.now
-		const syncRunner = deps.runSync ?? runGitSync
+		let gitQueue: Promise<unknown> = Promise.resolve()
+		const syncRunner = (options: SyncOptions): Promise<SyncResult> => {
+			const result = gitQueue.then(async () => {
+				if (disposed || options.heartbeat && !options.heartbeat.active()) throw new Error('Operation cancelled')
+				gitRunning = true
+				try { return await (deps.runSync ?? runGitSync)(options) } finally { gitRunning = false }
+			})
+			gitQueue = result.catch(() => undefined)
+			return result
+		}
 		const linkMounter = deps.mountLinks ?? mountBotLinks
 		const linkPruner = deps.pruneLinks ?? pruneStaleLinks
 		const linkInspector = deps.inspectLinks ?? inspectBotLinks
@@ -224,6 +243,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		const isActive = (cfg: PluginConfig): boolean => !pluginCheck && cfg.repoUrl !== ''
 		let intervalHandle: ReturnType<typeof setInterval> | null = null
 		let disposed = false
+		let stopFailoverTimer: (() => void) | null = null
+		let failoverStateWritten = !pluginCheck && fs.existsSync(failoverStatePath(orcaRoot))
 
 		// ---- UI and storage: only on change -------------------------------------------------
 
@@ -319,11 +340,76 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			persist(next)
 		}
 
+		const heartbeat = async (hosts: string[], active: () => boolean, write: boolean): Promise<{ values: Record<string, unknown>; warnings: string[] }> => {
+			const cfg = currentConfig
+			if (!isActive(cfg) || !cfg.failoverEnabled || cfg.pullOnly || cfg.hostTag === 'ant' || !active()) throw new Error('Heartbeat inactive')
+			const res = await syncRunner({ repoUrl: cfg.repoUrl, repoDir: cfg.repoDir, hostTag: cfg.hostTag, pullOnly: cfg.pullOnly,
+				gitBinary: cfg.gitBinary, sshKeyPath: cfg.sshKeyPath || undefined, platform,
+				heartbeat: { hostTag: cfg.hostTag, hosts, publish: write, pullOnly: cfg.pullOnly, ttlSeconds: cfg.publicHeartbeatTtlSeconds, now, active } })
+			for (const warning of res.warnings ?? []) {
+				if (!loggedNotes.has(`heartbeat:${warning}`)) { loggedNotes.add(`heartbeat:${warning}`); orca.log(`heartbeat warning: ${warning}`) }
+			}
+			if (!res.heartbeats || res.outcome !== 'synced') throw new Error('Heartbeat Git check failed')
+			return { values: res.heartbeats, warnings: res.warnings ?? [] }
+		}
+		const onFailoverState = (state: FailoverState): void => {
+			if (pluginCheck) return
+			if (!state.enabled && !failoverStateWritten && !snapshot.failover && !state.errors.length) return
+			if (state.enabled || failoverStateWritten || state.errors.length) {
+				try { (deps.writeFailoverState ?? writeFailoverState)(failoverStatePath(orcaRoot), state); failoverStateWritten = true }
+				catch {
+					// Do not leave a previously fresh leader snapshot trusted after invalidation failed.
+					try { if (fs.existsSync(failoverStatePath(orcaRoot))) fs.unlinkSync(failoverStatePath(orcaRoot)) }
+					catch { orca.log('Local MCP snapshot invalidation failed; filesystem repair required') }
+					state = { ...state, errors: [...state.errors, 'Local MCP state could not be saved'] }
+					orca.log('Local MCP state could not be saved; leadership snapshot is uncertain')
+				}
+			}
+			if (!disposed) publish({ ...snapshot, failover: state })
+		}
+		const failover = createFailoverController({
+			cli: deps.orcaCli ?? runOrcaCli, probe: deps.probePeer ?? probePeer, now, onState: onFailoverState,
+			loadLedger: async () => { await previousCleanup; return pluginCheck ? null : orca.storage.get('failover.ledger.v1') },
+			saveLedger: async (ledger) => { if (!pluginCheck) await orca.storage.set('failover.ledger.v1', ledger) },
+			readHeartbeats: async (hosts, active) => (await heartbeat(hosts, active, false)).values,
+			publishHeartbeat: async (active) => {
+				const cfg = currentConfig
+				return (await heartbeat(cfg.priorityOrder.slice(0, cfg.priorityOrder.indexOf(cfg.hostTag)).filter((h) => h !== 'ant'), active, true)).warnings
+			}
+		})
+		const configureFailover = (cfg: PluginConfig): void => {
+			if (pluginCheck || disposed) return
+			failover.configure({ hostTag: cfg.hostTag, pullOnly: cfg.pullOnly, repoUrl: cfg.repoUrl,
+				failoverEnabled: cfg.failoverEnabled, priorityOrder: cfg.priorityOrder, failoverAutomationPrefix: cfg.failoverAutomationPrefix,
+				peerProbeIntervalSeconds: cfg.peerProbeIntervalSeconds, failoverThreshold: cfg.failoverThreshold,
+				publicHeartbeatTtlSeconds: cfg.publicHeartbeatTtlSeconds, peerHostMap: cfg.peerHostMap, failoverErrors: cfg.failoverErrors,
+				// Changing the repository or credentials invalidates outstanding heartbeat callbacks too.
+				scope: JSON.stringify([cfg.repoDir, cfg.gitBinary, cfg.sshKeyPath])
+			})
+		}
+		const restartFailoverTimer = (): void => {
+			stopFailoverTimer?.()
+			stopFailoverTimer = null
+			if (disposed || pluginCheck || deps.disableTimers || !currentConfig.failoverEnabled && !failover.needsRecovery()) return
+			const callback = (): void => { void failover.tick().then(() => {
+				if (!currentConfig.failoverEnabled && !failover.needsRecovery()) { stopFailoverTimer?.(); stopFailoverTimer = null }
+			}) }
+			if (deps.setFailoverInterval) stopFailoverTimer = deps.setFailoverInterval(callback, currentConfig.peerProbeIntervalSeconds * 1000)
+			else {
+				const timer = setInterval(callback, currentConfig.peerProbeIntervalSeconds * 1000)
+				timer.unref?.()
+				stopFailoverTimer = () => clearInterval(timer)
+			}
+		}
+
 		// ---- config ------------------------------------------------------------------------
 
+		let configRead = 0
 		const loadConfig = async (): Promise<PluginConfig> => {
+			const read = ++configRead
 			try {
 				const raw = await orca.settings.get()
+				if (disposed || read !== configRead) return currentConfig
 				currentConfig = pluginCheck
 					? parseConfig(raw as Record<string, unknown>, platform, hostname, homeDir)
 					: resolveConfig(raw as Record<string, unknown>, { orcaRoot, platform, hostname, homeDir })
@@ -335,8 +421,10 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					)
 				}
 			} catch {
+				if (disposed || read !== configRead) return currentConfig
 				currentConfig = parseConfig({}, platform, hostname, homeDir)
 			}
+			configureFailover(currentConfig)
 			return currentConfig
 		}
 
@@ -597,6 +685,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			const prevOutcome = snapshot.outcome
 			publish({
 				...configFields(pulledCfg),
+				...(snapshot.failover ? { failover: failover.state() } : {}),
 				outcome: res.outcome,
 				lastSyncAt: res.lastSyncAt,
 				commitSha: res.commitSha,
@@ -638,6 +727,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					orca.log(`sync note: ${note}`)
 				}
 			}
+			if (!pluginCheck) await failover.tick()
 		}
 
 		/**
@@ -762,7 +852,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		}
 
 		const addRole = async (input: unknown): Promise<DeclarationResult> => {
-			if (pluginCheck || disposed || declaring || syncInFlight || sendingCards) return { status: 'error', message: 'Add Role is inactive or another operation is in progress' }
+			if (pluginCheck || disposed || declaring || syncInFlight || sendingCards || gitRunning) return { status: 'error', message: 'Add Role is inactive or another operation is in progress' }
 			declaring = true
 			try {
 				const cfg = await loadConfig()
@@ -855,18 +945,25 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 						...event.env,
 						BOT_SYNC_HOST: cfg.hostTag,
 						BOT_SYNC_DIR: cfg.repoDir,
+						BOT_SYNC_FAILOVER_STATE: failoverStatePath(orcaRoot),
+						BOT_SYNC_FAILOVER_ENABLED: cfg.failoverEnabled ? '1' : '0',
+						BOT_SYNC_FAILOVER_CONFIG_ID: failoverConfigurationId(cfg),
+						BOT_SYNC_PRIORITY_ORDER: JSON.stringify(cfg.priorityOrder),
 						BOT_SYNC_PULL_ONLY: cfg.pullOnly ? '1' : '0'
 					}
 				})
 			}),
 			orca.settings.onDidChange(() => {
 				if (pluginCheck) return
+				failover.invalidate()
 				void (async () => {
 					await loadConfig()
 					if (disposed) {
 						return
 					}
 					restartTimer()
+					await failover.tick()
+					restartFailoverTimer()
 					const message =
 						snapshot.message === NO_REPO_MESSAGE && isActive(currentConfig) ? 'Ready' : snapshot.message
 					publish({ ...snapshot, ...configFields(currentConfig), message })
@@ -879,6 +976,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		void (async () => {
 			try {
+				await previousCleanup
 				const saved = pluginCheck ? null : (await orca.storage.get(STORAGE_SNAPSHOT_KEY)) as unknown
 				const cfg = await loadConfig()
 				if (disposed) {
@@ -898,6 +996,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				}
 				publish(restored)
 				restartTimer()
+				await failover.tick()
+				restartFailoverTimer()
 				refreshLocalState(true)
 				await yieldToEventLoop()
 				keepMcpServerCopyCurrent(cfg)
@@ -908,6 +1008,10 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 
 		activeCleanup = () => {
 			disposed = true
+			const stopped = failover.dispose()
+			cleanupBarrier = failover.settled()
+			stopFailoverTimer?.()
+			stopFailoverTimer = null
 			if (intervalHandle) {
 				clearInterval(intervalHandle)
 				intervalHandle = null
@@ -924,13 +1028,15 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			for (const d of disposables) {
 				d.dispose()
 			}
+			return stopped
 		}
 	}
 }
 
-export function deactivate(): void {
-	activeCleanup?.()
+export function deactivate(): Promise<void> {
+	const stopped = activeCleanup?.()
 	activeCleanup = null
+	return stopped ?? Promise.resolve()
 }
 
 const defaultActivate = createWorkerActivator()

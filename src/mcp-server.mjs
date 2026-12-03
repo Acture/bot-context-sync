@@ -42,7 +42,7 @@ function slugifyHostTag(text) {
 	return slug || 'host'
 }
 /** Keep in step with orca-plugin.json "version" (a test checks it). The stable copy has no manifest to read. */
-const SERVER_VERSION = '0.0.2'
+const SERVER_VERSION = '0.0.3'
 
 /**
  * Find the host identity file: `.host` before legacy `HOST.md`, first in the bot's
@@ -84,6 +84,53 @@ function getRepoDir() {
 
 function isPullOnly() {
 	return process.env.BOT_SYNC_PULL_ONLY === '1' || process.env.ORCA_SYNC_PULL_ONLY === '1'
+}
+
+/** A projection of the worker's observation, never a second election or an automation action. */
+function getActiveLeader() {
+	const hostTag = resolveHostTag()
+	const tag = (s) => typeof s === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(s)
+	let priorityOrder = []
+	try { priorityOrder = JSON.parse(process.env.BOT_SYNC_PRIORITY_ORDER || '[]') } catch { /* Untrusted/missing launch context. */ }
+	if (!Array.isArray(priorityOrder) || priorityOrder.length > 32 || !priorityOrder.every(tag) || new Set(priorityOrder).size !== priorityOrder.length) priorityOrder = []
+	const fallback = { hostTag, priorityOrder, role: 'disabled', desiredRole: 'disabled', activeLeader: null,
+		onlineCandidates: [], stale: true, status: 'uncertain', automationStatus: 'unmanaged', errors: ['Worker snapshot is unavailable or untrusted'] }
+	try {
+		const file = process.env.BOT_SYNC_FAILOVER_STATE || path.join(os.homedir(), '.orca', 'scripts', 'bot-context-sync', 'failover-state.json')
+		const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+		if (process.env.BOT_SYNC_FAILOVER_ENABLED !== '1' || process.env.BOT_SYNC_PULL_ONLY !== '0' || isPullOnly() || hostTag === 'ant' ||
+			!tag(process.env.BOT_SYNC_HOST) || hostTag !== process.env.BOT_SYNC_HOST || raw.hostTag !== process.env.BOT_SYNC_HOST ||
+			!/^[a-f0-9]{64}$/.test(raw.configurationId) || raw.configurationId !== process.env.BOT_SYNC_FAILOVER_CONFIG_ID ||
+			raw.schemaVersion !== 1 || raw.lifecycle !== 'running' || raw.enabled !== true || raw.hostTag !== hostTag ||
+			!Array.isArray(priorityOrder) || !priorityOrder.length || priorityOrder.length > 32 || !priorityOrder.every(tag) ||
+			new Set(priorityOrder).size !== priorityOrder.length || !priorityOrder.includes(hostTag) ||
+			JSON.stringify(raw.priorityOrder) !== JSON.stringify(priorityOrder)) return fallback
+		const roles = ['leader', 'failover-leader', 'standby', 'partition-standby', 'disabled']
+		if (!roles.includes(raw.role) || !roles.includes(raw.desiredRole)) return fallback
+		const age = Date.now() - raw.checkedAt
+		if (typeof raw.checkedAt !== 'number' || !Number.isFinite(age) || age < -30_000 || typeof raw.staleAfterMs !== 'number' ||
+			raw.staleAfterMs < 1 || raw.staleAfterMs > 10_800_000 || age > raw.staleAfterMs) return fallback
+		const higher = priorityOrder.slice(0, priorityOrder.indexOf(hostTag)).filter((host) => host !== 'ant')
+		const peers = raw.peers
+		if (!Array.isArray(peers) || JSON.stringify(peers.map((p) => p?.hostTag)) !== JSON.stringify(higher) ||
+			peers.some((p) => !['reachable', 'unreachable', 'unknown'].includes(p.direct) || !['fresh', 'expired', 'missing', 'invalid', 'future', 'unknown'].includes(p.heartbeat))) return fallback
+		const online = raw.onlineCandidates
+		if (!Array.isArray(online) || new Set(online).size !== online.length ||
+			JSON.stringify(online) !== JSON.stringify(priorityOrder.filter((host) => host === hostTag ? online.includes(host) : peers.some((p) => p.hostTag === host && (p.direct === 'reachable' || p.heartbeat === 'fresh')))) ||
+			online.some((host) => host !== hostTag && !peers.some((p) => p.hostTag === host && (p.direct === 'reachable' || p.heartbeat === 'fresh')))) return fallback
+		const leading = ['leader', 'failover-leader'].includes(raw.role)
+		if (raw.role === 'leader' && higher.length || raw.role === 'failover-leader' && (!higher.length || peers.some((p) => p.direct !== 'unreachable' || !['expired', 'missing'].includes(p.heartbeat))) ||
+			leading && (!online.includes(hostTag) || online[0] !== hostTag) ||
+			raw.role === 'standby' && peers.some((p) => p.heartbeat !== 'unknown') ||
+			raw.role === 'partition-standby' && peers.some((p) => p.direct === 'reachable') ||
+			raw.role !== raw.desiredRole && !(raw.role === 'partition-standby' && ['leader', 'failover-leader'].includes(raw.desiredRole)) ||
+			!['unmanaged', 'pending', 'applied', 'error'].includes(raw.automationStatus) ||
+			raw.activeLeader !== (leading && raw.automationStatus === 'applied' ? hostTag : null)) return fallback
+		const confirmed = raw.automationStatus === 'applied'
+		return { hostTag, priorityOrder, role: confirmed ? raw.role : 'disabled', desiredRole: raw.desiredRole, activeLeader: confirmed ? raw.activeLeader : null,
+			onlineCandidates: online, stale: false, status: confirmed ? 'observed' : 'uncertain', checkedAt: raw.checkedAt,
+			automationStatus: raw.automationStatus, errors: Array.isArray(raw.errors) && raw.errors.length ? ['worker_reported_errors: check Bot Sync panel'] : [] }
+	} catch { return fallback }
 }
 
 /**
@@ -168,6 +215,7 @@ function formatDate(d) {
 }
 
 function handleToolCall(name, args) {
+	if (name === 'get_active_leader') return getActiveLeader()
 	const hostTag = resolveHostTag()
 	const repoDir = getRepoDir()
 	const pullOnly = isPullOnly()
@@ -258,6 +306,12 @@ function handleToolCall(name, args) {
 }
 
 const TOOLS = [
+	{
+		name: 'get_active_leader',
+		description: 'Read the local worker\'s sanitized priority/leader observation and online candidates. Stale or uninitialized observations return disabled with no candidates; this is not a distributed lock. Never probes, writes Git, or edits automations.',
+		inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+		annotations: { readOnlyHint: true, destructiveHint: false }
+	},
 	{
 		name: 'get_host_identity',
 		description: 'Return the current host tag, the host identity file (.host, falling back to legacy HOST.md) and its text, the shared-sync repo directory, the pullOnly flag, the role folders in the repo, and the host-owned write paths.',

@@ -89,11 +89,11 @@ const NOT_SECRETS = [
 ]
 
 const SECRETS: [string, string][] = [
-	['token ghp_0123456789abcdefghijABCDEFGHIJ012345 here', 'GitHub token'],
-	['github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ', 'GitHub token'],
-	['OPENAI=sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0f', 'API key'],
-	['key: sk-ant-api03-Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe-AA', 'API key'],
-	['xoxb-123456789012-1234567890123-AbCdEfGhIjKl', 'Slack token'],
+	[['token gh', 'p_', '0123456789abcdefghij', 'ABCDEFGHIJ012345 here'].join(''), 'GitHub token'],
+	[['github_', 'pat_', '11ABCDEFG0123456789_', 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJ'].join(''), 'GitHub token'],
+	[['OPENAI=sk', '-proj-', 'Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb7cDe0f'].join(''), 'API key'],
+	[['key: sk', '-ant-api03-', 'Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe-AA'].join(''), 'API key'],
+	[['xox', 'b-', '123456789012-1234567890123-AbCdEfGhIjKl'].join(''), 'Slack token'],
 	['join with orca://pair?code=abc', 'Orca pairing link'],
 	['-----BEGIN OPENSSH PRIVATE KEY-----', 'private key']
 ]

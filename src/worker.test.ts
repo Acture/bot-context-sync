@@ -97,6 +97,58 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 	return { promise, resolve }
 }
 
+test('failover worker serializes heartbeats with ordinary sync and never publishes for ant or pull-only', async () => {
+	for (const settings of [{ hostTag: 'desktop', pullOnly: false, failoverEnabled: true }, { hostTag: ' ＡＮＴ ', pullOnly: false, failoverEnabled: true }, { hostTag: 'desktop', pullOnly: true, failoverEnabled: true }, { hostTag: 'desktop', pullOnly: false, failoverEnabled: false }]) {
+		const h = makeHarness()
+		try {
+			const calls: import('./git-sync.ts').SyncOptions[] = []
+			const cli: string[][] = []
+			let active = 0
+			let maxActive = 0
+			const worker = await mountWorker({ default: createWorkerActivator({ ...baseDeps(h, async (opts) => {
+				active++; maxActive = Math.max(maxActive, active); calls.push(opts)
+				await Promise.resolve(); active--
+				return { ...upToDate('abc', h.clock.now), ...(opts.heartbeat ? { heartbeats: {} } : {}) }
+			}), orcaCli: async (args) => { cli.push(args); return { automations: [], items: [] } }, probePeer: async () => { throw new Error('No direct probe expected') }, mcpServerSource: null }), deactivate },
+			{ host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, priorityOrder: 'desktop,ant', ...settings } }) })
+			await settleBackground()
+			await worker.request('sync.now'); await h.waitForSettled(1)
+			const eligible = settings.hostTag === 'desktop' && !('pullOnly' in settings && settings.pullOnly) && !('failoverEnabled' in settings && settings.failoverEnabled === false)
+			assert.equal(calls.some((c) => c.heartbeat?.publish), eligible)
+			assert.equal(maxActive, 1)
+			if ('failoverEnabled' in settings && settings.failoverEnabled === false) assert.deepEqual(cli, [])
+			assert.equal((await worker.request('sync.status')).failover?.role ?? 'disabled', eligible ? 'leader' : 'disabled')
+			await worker.deactivate()
+		} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+	}
+})
+
+test('failover timer has one owner, respects unload and stays inert under plugin check', async () => {
+	const h = makeHarness()
+	try {
+		let callback: (() => void) | undefined
+		let starts = 0
+		let stops = 0
+		let writes = 0
+		const deps: WorkerDeps = { ...baseDeps(h, async (opts) => ({ ...upToDate('abc', h.clock.now), ...(opts.heartbeat ? { heartbeats: {} } : {}) })), disableTimers: false, mcpServerSource: null,
+			orcaCli: async () => ({ automations: [], items: [] }), writeFailoverState: () => { writes++ },
+			setFailoverInterval: (fn, ms) => { assert.equal(ms, 30_000); callback = fn; starts++; return () => { stops++ } } }
+		const settings = { ...SETTINGS, repoDir: h.repoDir, hostTag: 'desktop', priorityOrder: 'desktop', failoverEnabled: true }
+		let api: OrcaWorkerApi | undefined
+		const activate = createWorkerActivator(deps)
+		const worker = await mountWorker({ default: (orca: OrcaWorkerApi) => { api = orca; activate(orca) }, deactivate }, { host: mockHost({ settings }) })
+		await settleBackground(); assert.equal(starts, 1)
+		await api!.settings.set('failoverEnabled', false); await settleBackground()
+		assert.equal(stops, 1); assert.equal((await worker.request('sync.status')).failover?.role, 'disabled')
+		await api!.settings.set('failoverEnabled', true); await settleBackground(); assert.equal(starts, 2)
+		await worker.deactivate(); assert.equal(stops, 2)
+		const before = writes; callback!(); await settleBackground(); assert.equal(writes, before)
+		const checked = await mountWorker({ default: createWorkerActivator({ ...deps, pluginCheck: true }), deactivate }, { host: mockHost({ settings }) })
+		await settleBackground(); assert.equal(starts, 2); assert.equal(writes, before)
+		await checked.deactivate()
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+})
+
 test('injects BOT_SYNC_* env on agent.launch.before and runs sync.now in the background', async () => {
 	const h = makeHarness()
 	try {
@@ -584,10 +636,10 @@ test('pull marks a missing local role once across reloads; the launch hook mount
 		fs.mkdirSync(path.join(h.repoDir, '.git'))
 		const fleetFile = path.join(h.repoDir, 'fleet.json')
 		const fleet = {
-			devices: ['mac', 'ejlo', 'office'],
+			devices: ['mac', 'backup', 'office'],
 			hosts: { office: { pullOnly: true } },
 			roles: {
-				alpha: { label: 'Alpha', keywords: ['Alpha'], purpose: 'Review notes.', desiredOn: ['mac', 'ejlo'] },
+				alpha: { label: 'Alpha', keywords: ['Alpha'], purpose: 'Review notes.', desiredOn: ['mac', 'backup'] },
 				legacy: { label: 'Legacy', keywords: ['Legacy'] }
 			}
 		}
@@ -607,7 +659,7 @@ test('pull marks a missing local role once across reloads; the launch hook mount
 		await first.request('sync.now')
 		await h.waitForSettled(1)
 		const initial = await first.request('sync.status')
-		assert.deepEqual(initial.addRoleHosts, [{ tag: 'mac', pullOnly: false }, { tag: 'ejlo', pullOnly: false }, { tag: 'office', pullOnly: true }])
+		assert.deepEqual(initial.addRoleHosts, [{ tag: 'mac', pullOnly: false }, { tag: 'backup', pullOnly: false }, { tag: 'office', pullOnly: true }])
 		assert.ok(initial.roles?.find((r) => r.role === 'alpha')?.rows.find((r) => r.thisDevice)?.words.includes('待在本机创建'))
 		assert.ok(initial.roles?.find((r) => r.role === 'legacy')?.rows.find((r) => r.thisDevice)?.words.includes('未配置'))
 		assert.equal(host.callsOf('notifications.show').length, 1)
@@ -621,7 +673,7 @@ test('pull marks a missing local role once across reloads; the launch hook mount
 		assert.equal(host2.callsOf('notifications.show').length, 0)
 		const newLocal = legacyBot(h.root, 'new', 'alpha')
 		const excluded = legacyBot(h.root, 'excluded', 'Ignored Alpha')
-		const remote = legacyBot(h.root, 'remote', 'Alpha@ejlo')
+		const remote = legacyBot(h.root, 'remote', 'Alpha@backup')
 		const unmanaged = legacyBot(h.root, 'unmanaged', 'Alpha owned')
 		fs.mkdirSync(path.join(unmanaged, 'shared'))
 		fs.writeFileSync(path.join(unmanaged, 'shared', 'keep.md'), 'mine')
@@ -749,4 +801,104 @@ test('the manifest is never written into the repository while git runs', async (
 	} finally {
 		fs.rmSync(h.root, { recursive: true, force: true })
 	}
+})
+
+test('late settings.get rejection cannot overwrite newer configuration or resurrect an unloaded worker', async () => {
+	const h = makeHarness()
+	try {
+		let api!: OrcaWorkerApi
+		let failNext = false
+		let rejectRead!: (error: Error) => void
+		let writes = 0
+		const activate = createWorkerActivator({ ...baseDeps(h, async () => upToDate('abc', h.clock.now)), mcpServerSource: null,
+			writeFailoverState: () => { writes++ }, orcaCli: async () => assert.fail('disabled worker must not edit automations') })
+		const worker = await mountWorker({ default: (orca: OrcaWorkerApi) => {
+			api = orca
+			activate({ ...orca, settings: { ...orca.settings, get: (() => {
+				if (failNext) { failNext = false; return new Promise((_, reject) => { rejectRead = reject }) }
+				return orca.settings.get()
+			}) as OrcaWorkerApi['settings']['get'] } })
+		}, deactivate }, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'desktop', priorityOrder: 'desktop' } }) })
+		await settleBackground()
+		failNext = true
+		await api.settings.set('hostTag', 'older')
+		await settleBackground()
+		await api.settings.set('hostTag', 'newer')
+		await settleBackground()
+		rejectRead(new Error('old read rejected'))
+		await settleBackground()
+		assert.equal((await worker.request('sync.status')).hostTag, 'newer')
+		failNext = true
+		await api.settings.set('hostTag', 'latest')
+		await settleBackground()
+		await worker.deactivate()
+		const before = writes
+		rejectRead(new Error('late rejected after dispose'))
+		await settleBackground()
+		assert.equal(writes, before)
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+})
+
+test('worker stores recovery outside Git, retries default-off cleanup, and persists an invalid snapshot on unload', async () => {
+	const h = makeHarness()
+	try {
+		let enabled = true
+		let failDisable = true
+		let callback!: () => void
+		let stopped = 0
+		const edits: string[][] = []
+		const host = mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'desktop', priorityOrder: 'desktop', failoverEnabled: false },
+			storage: { 'failover.ledger.v1': { version: 1, entries: [{ id: 'auto-1', prefix: 'Slack｜', phase: 'enable-pending' }] } } })
+		const worker = await mountWorker({ default: createWorkerActivator({ ...baseDeps(h, async () => assert.fail('default-off recovery must not run failover Git')),
+			disableTimers: false, mcpServerSource: null,
+			setFailoverInterval: (fn) => { callback = fn; return () => { stopped++ } },
+			orcaCli: async (args) => {
+				if (args[1] === 'list') return { automations: [{ id: 'auto-1', name: 'Slack｜Inbox', enabled, rrule: null, dtstart: null, once: null,
+					executionTargetType: 'local', executionTargetId: 'local', schedulerOwner: 'local_host_service',
+					bot: { botId: 'bot-1', runsIn: 'new', resultsTo: 'inbox' }, on: [{ source: 'slack', event: 'message' }] }],
+					items: [{ automationId: 'auto-1', selector: { kind: 'self' } }] }
+				edits.push(args)
+				if (failDisable) throw new Error('simulated busy CLI')
+				enabled = false
+				return {}
+			}
+		}), deactivate }, { host })
+		await settleBackground()
+		assert.equal((await worker.request('sync.status')).failover?.automationStatus, 'error')
+		assert.equal(typeof callback, 'function')
+		failDisable = false; h.clock.now += 60_000
+		callback(); await settleBackground()
+		assert.equal(enabled, false)
+		assert.equal(stopped, 1)
+		assert.deepEqual((host.data().storage['failover.ledger.v1'] as { entries: unknown[] }).entries, [])
+		assert.ok(edits.every((args) => args[3] === '--disabled'))
+		await worker.deactivate()
+		const snapshot = JSON.parse(fs.readFileSync(path.join(h.root, 'scripts', 'bot-context-sync', 'failover-state.json'), 'utf8')) as Record<string, unknown>
+		assert.equal(snapshot.lifecycle, 'stopped')
+		assert.equal(snapshot.checkedAt, null)
+		assert.equal(snapshot.activeLeader, null)
+		assert.equal(snapshot.role, 'disabled')
+		assert.equal(fs.existsSync(path.join(h.repoDir, 'failover.ledger.v1')), false)
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+})
+test('failed stopped-snapshot replacement removes the previously fresh leader file', async () => {
+	const h = makeHarness()
+	try {
+		let refuseStopped = false
+		const file = path.join(h.root, 'scripts', 'bot-context-sync', 'failover-state.json')
+		const worker = await mountWorker({ default: createWorkerActivator({ ...baseDeps(h, async () => ({ ...upToDate('abc', h.clock.now), heartbeats: {} })),
+			mcpServerSource: null, orcaCli: async () => ({ automations: [], items: [] }),
+			writeFailoverState: (target, state) => {
+				if (refuseStopped) throw new Error('replacement denied')
+				fs.mkdirSync(path.dirname(target), { recursive: true })
+				fs.writeFileSync(target, JSON.stringify(state))
+			}
+		}), deactivate }, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'desktop', priorityOrder: 'desktop', failoverEnabled: true } }) })
+		await settleBackground()
+		assert.equal((JSON.parse(fs.readFileSync(file, 'utf8')) as { activeLeader: string }).activeLeader, 'desktop')
+		refuseStopped = true
+		await worker.deactivate()
+		assert.equal(fs.existsSync(file), false)
+		assert.match(worker.logs.join(' '), /snapshot is uncertain/)
+	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
 })

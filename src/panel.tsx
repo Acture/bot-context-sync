@@ -263,6 +263,12 @@ export default function Panel() {
 
 			{errText ? <Text tone="danger">{errText}</Text> : null}
 			{showingAdd && state.addRoleHosts?.length ? <AddRole hosts={state.addRoleHosts} disabled={isBusy || state.running} /> : null}
+			{state.failover?.enabled ? <Card title={`Failover: ${state.failover.role}`} description={`Desired: ${state.failover.desiredRole} · Active leader: ${state.failover.activeLeader ?? 'unconfirmed'} · Automations: ${state.failover.automationStatus} · Failed cycles: ${state.failover.consecutiveFailures}`}>
+				<Stack gap="xs">
+					{state.failover.peers.map((peer) => <Text key={peer.hostTag} size="xs">{`${peer.hostTag}: direct ${peer.direct} · heartbeat ${peer.heartbeat}`}</Text>)}
+					{state.failover.errors.map((error) => <Text key={error} tone="warning" size="xs">{error}</Text>)}
+				</Stack>
+			</Card> : state.failover?.automationStatus === 'error' ? <Text tone="warning">Controlled automation cleanup failed; check local Orca CLI.</Text> : null}
 			{deliveries ? <Card title={`Creation handoffs: ${deliveries.roleId}`} description="Delivered means the handoff reached a secretary, not that a bot exists.">
 				<List label="Dispatch results">
 					{deliveries.results.map((r) => <ListItem key={r.host} title={`${r.host} · ${r.status}`} description={r.message} />)}

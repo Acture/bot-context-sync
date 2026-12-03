@@ -85,6 +85,7 @@ export type ThisDevice = {
 }
 
 export type SyncSnapshot = {
+	failover?: import('./failover.ts').FailoverState
 	hostTag: HostTag
 	repoDir: string
 	/** No longer sent (a URL can carry credentials); kept so snapshots saved by early versions still type-check. */

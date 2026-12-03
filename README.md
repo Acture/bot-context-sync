@@ -4,6 +4,8 @@ An Orca plugin for people who run Orca bots on more than one computer. It keeps 
 
 It works on macOS, Linux and Windows.
 
+Current version: **0.0.3**. See the [release notes](RELEASE-NOTES.md) for optional Slack automation failover and its operating boundaries.
+
 ## How it works
 
 - **One shared repository.** You create a private Git repository. Each computer clones it to `~/.orca/shared-sync` (configurable) and syncs it in the background: fetch, rebase, push, every 5 minutes by default and whenever you press **Sync Now**.
@@ -53,9 +55,9 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
 ```json
 {
   "devices": {
-    "mac": ["mbp"],
-    "amdac": ["pc"],
-    "ejlo": ["backup"],
+    "laptop": ["mbp"],
+    "desktop": ["pc"],
+    "backup": ["backup"],
     "office": []
   },
   "roles": {
@@ -67,14 +69,14 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
       "watches": "The shared reading list",
       "does": "Flags new sources by topic",
       "reports": "A short summary in the owner chat",
-      "desiredOn": ["mac", "amdac", "ejlo"],
-      "defaultAgentByHost": { "mac": "codex", "amdac": "codex", "ejlo": "claude" }
+      "desiredOn": ["laptop", "desktop", "backup"],
+      "defaultAgentByHost": { "laptop": "codex", "desktop": "codex", "backup": "claude" }
     }
   },
   "hosts": {
-    "mac": { "rootLedgers": ["mac-ledger.md"], "hostDescription": "Laptop, daily work" },
-    "amdac": { "hostDescription": "GPU desktop, always on" },
-    "ejlo": { "hostDescription": "Backup desktop" },
+    "laptop": { "rootLedgers": ["laptop-ledger.md"], "hostDescription": "Laptop, daily work" },
+    "desktop": { "hostDescription": "GPU desktop, always on" },
+    "backup": { "hostDescription": "Backup desktop" },
     "office": { "pullOnly": true, "excludeBots": ["Local Only"] }
   }
 }
@@ -91,13 +93,13 @@ Plugin settings override `fleet.json`: a setting that is set (non-empty) wins, a
 1. On a writable device with an initialized shared clone and no local `roles` override, open **Add Role**. Enter a cross-platform ID, a label, one or more keywords, and a one-line purpose. `watches`, `does`, `reports`, and per-device default agent IDs are optional metadata. Hosts from the configured device list, `fleet.json` devices/hosts, and this device are selectable; known pull-only hosts are not selected by default. Set `pullOnly` per device in the shared fleet if other devices should know about it.
 2. **Declare & Sync** writes `fleet.json` and initializes only absent rules, targeted memory, log README and skills README files. It publishes a single scoped commit, not the normal sync batch. Any staged change, dirty `fleet.json`, diverged checkout, existing role ID, or unsafe path stops the operation. Run **Sync Now** first if the clone has no upstream yet. Unrelated unstaged files stay untouched. If transport fails after the local commit, retry the unchanged form; it verifies the existing commit and sends exactly that commit. If the remote changed in the meantime, inspect and reconcile the local declaration manually; regular sync will not automatically rebase a divergent pending declaration.
 3. After a pull, missing targeted local roles show **待在本机创建**, with one aggregate notification for newly missing roles. Notifications are remembered across worker reloads. **Ask local secretary** requests a handoff for this device; **Send to missing targets** checks the reachable bot roster for each target and requests only missing roles. Neither action creates a bot. **Delivered** means the secretary got a handoff, not that a card is already visible or a bot was created. Offline targets can pull later and act locally; configuration/permission errors require attention. When delivery is unconfirmed, check the secretary chat before trying again.
-4. To enable handoffs, configure **Creation Card Sender Terminal** to the live `term_…` handle of your own dedicated local Orca terminal (for example, print `$ORCA_TERMINAL_HANDLE` in that terminal) and **Creation Card Routes** to local settings JSON. This is explicit sender authorization, not a search for a pane to speak as. Use the bot ID from `orca bot list --json`; for a paired Orca server use the saved server selector shown by Orca. For example, from Mac:
+4. To enable handoffs, configure **Creation Card Sender Terminal** to the live `term_…` handle of your own dedicated local Orca terminal (for example, print `$ORCA_TERMINAL_HANDLE` in that terminal) and **Creation Card Routes** to local settings JSON. This is explicit sender authorization, not a search for a pane to speak as. Use the bot ID from `orca bot list --json`; for a paired Orca server use the saved server selector shown by Orca. For example, from the laptop:
 
    ```json
    {
-     "mac": { "secretary": "mac-secretary-id" },
-     "amdac": { "server": "amdac-server", "secretary": "amdac-secretary-id" },
-     "ejlo": { "server": "ejlo-server", "secretary": "ejlo-secretary-id" }
+     "laptop": { "secretary": "laptop-secretary-id" },
+     "desktop": { "server": "desktop-server", "secretary": "desktop-secretary-id" },
+     "backup": { "server": "backup-server", "secretary": "backup-secretary-id" }
    }
    ```
 
@@ -119,6 +121,13 @@ All settings are optional except `repoUrl` on a new install.
 | `roles` | empty | JSON describing roles (below). Empty: each bot is its own role. |
 | `intervalSeconds` | `300` | Background sync interval (30–3600). |
 | `pullOnly` | `false` | Never commit or push from this computer, and write no manifest. |
+| `failoverEnabled` | `false` | Opt in to local Slack automation failover; ordinary context sync is independent. |
+| `priorityOrder` | empty | Comma-separated host tags, highest priority first, e.g. `laptop, desktop, backup`. |
+| `failoverAutomationPrefix` | `Slack｜` | Exact name prefix for controlled Slack message automations; empty is refused. |
+| `peerProbeIntervalSeconds` | `30` | Direct peer probe / heartbeat cycle, integer 1–3600 seconds. |
+| `failoverThreshold` | `3` | Consecutive unreachable cycles before fetching public heartbeats, integer 1–100. |
+| `publicHeartbeatTtlSeconds` | `180` | Maximum fresh heartbeat age, integer 1–86400 seconds. |
+| `peerHostMap` | empty | Local JSON host/address overrides; otherwise use saved paired environments. |
 | `rootLedgers` | empty | Comma-separated root-level files this computer commits and pushes (each should have one writer). |
 | `excludeBots` | empty | Comma-separated bot-name keywords never linked here and never listed in the manifest. |
 | `sshKeyPath` | empty | Private key passed to ssh with `-i` and `IdentitiesOnly=yes`. Empty: ssh config and agent. |
@@ -163,7 +172,7 @@ Everything else (rules, skills, other devices' files) is pulled but never pushed
 
 **Secret check.** Before committing, the added lines are checked for GitHub tokens (`ghp_…`, `github_pat_…`), `sk-…` API keys (long, random-looking), Slack tokens (`xox…-`), private key blocks and `orca://pair?` links. A file with a match is held back: the sync names the file and line, commits the other files, and keeps pulling. Remove the match and the next sync commits the file. Other token formats are not detected.
 
-**File names.** A file whose name Windows cannot check out (one containing `< > : " | ? * \`, ending in a dot or space, or named like `NUL` or `COM1`) is never pushed, so it cannot stop the Windows computers from syncing; the panel lists it under Sync Warnings so you can rename it. If such a path reached the repository anyway (from an older version, or a commit by hand), a Windows computer skips it: the file stays in the repository and on the other computers, everything else keeps syncing, and the panel lists the skipped paths. This needs Git 2.42 or newer on that computer; once the path is renamed, the computer goes back to a full checkout. Don't commit by hand in the sync folder while paths are skipped: git leaves them out of such a commit, and the sync then refuses to push it.
+**File names.** A file whose name Windows cannot check out (one containing `< > : " | ? * `, ending in a dot or space, or named like `NUL` or `COM1`) is never pushed, so it cannot stop the Windows computers from syncing; the panel lists it under Sync Warnings so you can rename it. If such a path reached the repository anyway (from an older version, or a commit by hand), a Windows computer skips it: the file stays in the repository and on the other computers, everything else keeps syncing, and the panel lists the skipped paths. This needs Git 2.42 or newer on that computer; once the path is renamed, the computer goes back to a full checkout. Don't commit by hand in the sync folder while paths are skipped: git leaves them out of such a commit, and the sync then refuses to push it.
 
 **Conflicts.** A rebase conflict is saved as `<file>.conflict-<hostTag>-<time>.md` next to the file, a `conflict-backup/<hostTag>-<time>` branch is kept for 30 days, and syncing continues. A rebase that fails for another reason (a timeout, an untracked file in the way) is aborted and reported; local commits are kept and nothing is reset.
 
@@ -202,6 +211,46 @@ Earlier versions wrote a visible `HOST.md`. It is removed when it is generated t
 
 **Remove Stale Shared Links** (or `pruneStaleLinks` during repair) removes `shared` and `shared-fleet` links that point into the repository from folders of bots that were removed or no longer match a role. Explicit repair can replace a wrong link already managed by this repository; mismatched or unmanaged paths are only reported by automatic linking. Only recognized links are removed during explicit maintenance; real folders are never touched.
 
+## Optional priority failover for Slack message automations
+
+Failover is **off by default**. With `failoverEnabled: false`, the plugin does not probe peers, publish election heartbeats or take control of new automations. A durable obligation from an earlier enabled session is still recovered by disabling those recorded entries, unless this host is excluded. Existing Markdown sync continues as before. Configure the same `priorityOrder` on participating machines, for example `laptop, desktop, backup`, and initialize the shared clone with **Sync Now** before enabling failover. The clone must track an existing `origin` branch. No central server is required.
+
+Priority tags are trimmed and lowercased, unique, 1–40 letters/digits/hyphens, with an alphanumeric first and last character. Empty entries, duplicates, paths, more than 32 tags, and a local tag absent from the list suppress leadership with a panel error. The local `hostTag` also receives Unicode compatibility normalization. `ant` and `pullOnly: true` never become leader, probe peers, enter failover Git (including its lock/fetch), or edit any automation, including disable and restart cleanup. Ordinary pull-only context synchronization still works. A retained recovery obligation is reported for manual resolution while excluded; it is not silently cleared. Leave known pull-only devices out of the priority list; a lower node cannot infer another machine's local pull-only setting. `ant` is always excluded from eligible priorities.
+
+The highest eligible local host starts as `leader`. Every other participant probes only the earlier eligible hosts, concurrently, with a 1.5-second TCP timeout on their Orca port. One reachable higher host immediately produces `standby` and resets the failed-cycle counter. Three consecutive all-unreachable cycles (the default) are required before a fresh Git check. With 30-second cycles, that is three samples roughly 60–90 seconds after a failure, depending on its timing; a successful sample between failures resets the count. Manual sync cannot accelerate this counter.
+
+At the threshold and on subsequent failed cycles, the plugin fetches the tracked remote branch and reads every higher host's `.heartbeat/<host>.json` from that fetched commit, never from the working copy or an earlier cached tip. A heartbeat within the 180-second default TTL produces `partition-standby`. Only successfully confirmed missing or expired heartbeats permit `failover-leader`. Fetch/authentication/network errors, unreadable blobs, invalid timestamps or host tags, and timestamps over 30 seconds in the future suppress promotion. A timestamp up to 30 seconds ahead is treated as fresh until its TTL expires. A local backward clock step suppresses leadership for that evaluation. Keep clocks synchronized; choose a TTL comfortably longer than the heartbeat interval and expected scheduling/Git delays. TTL and the failed-cycle threshold are independent gates, so a fresh heartbeat may suppress takeover well after the third failure.
+
+The address override is local JSON:
+
+```json
+{
+  "laptop": { "hostname": "laptop.example", "port": 6768 },
+  "desktop": { "hostname": "desktop.example" }
+}
+```
+
+Use an actual paired/Tailscale hostname or address in your own settings. `port` is optional, default 6768. Without an override, the plugin calls `orca environment list --json`, matches the normalized saved environment `name` to the priority tag, and uses its preferred supported `endpoints[].endpoint` URL (then other supported endpoints). This command reads only the local pairing store and accepts no environment-routing flag. Duplicate matching names, unknown endpoints or missing addresses suppress promotion until corrected. Endpoint credentials are refused; addresses and pairing data never enter the heartbeat or MCP output. A successful TCP connect proves that the configured port accepts connections, not application-level health; check the mapping carefully.
+
+Only local bot automations whose names start with `failoverAutomationPrefix` (default `Slack｜`) are controlled. Each must have exclusively `on` triggers with `source: "slack"` and `event: "message"`, no one-shot trigger, and explicit public CLI `rrule: null` and `dtstart: null` fields (not internal storage sentinels). The current CLI must also identify the automation as `items[].selector.kind: "self"`, with `executionTargetType: "local"`, `executionTargetId: "local"`, `schedulerOwner: "local_host_service"` and a valid `bot.botId`. Scheduled tasks, mentions, reactions, mixed-source automations, SSH/paired targets and unknown ownership are excluded. Empty prefixes are invalid. The plugin uses argv calls to `orca automations list --environment local --json` and `orca automations edit <id> --enabled|--disabled --environment local --json`, removing inherited remote pairing and agent environment selectors first. It never invokes an automation run or posts to Slack.
+
+Leaders first recheck higher-priority public heartbeats and successfully publish their own heartbeat, then enable disabled matching entries; standby roles disable enabled matching entries. Failed publication never enables a new entry. An enable failure attempts rollback and leaves the **desired role** visible with `automationStatus: error` and `activeLeader: null`. Applied local enable/disable commands confirm only this instance's state, not remote execution. Failed list/edit operations retry with 60-second exponential backoff capped at five minutes.
+
+The plugin's local storage key `failover.ledger.v1` records managed IDs, their prefix scopes, and pending enable/disable obligations outside the shared repository. Enable intent is persisted before issuing the CLI edit. Configuration changes, restart (even default-off), and unload recover outstanding enables; a failed cleanup keeps the ledger and reports an error. A default-off installation with no ledger never lists or edits automations. Observed entries that were already enabled are recorded but are not claimed as this instance's enable ownership. Changed/removed/remote entries that no longer match the recorded scope require manual resolution and are retained rather than edited.
+
+Unload immediately invalidates the published snapshot, stops new cycles, and waits up to 30 seconds for pending work and cleanup. An enable acknowledged later is still compensated while the process survives; the next activation in that process waits for the old controller to settle. Default-off recovery failures receive bounded periodic retries. Hard process termination cannot recall a command already accepted externally: the persisted intent allows a later eligible startup to retry cleanup, but an externally delayed command can still outlive a restart check. Excluded ant/pull-only hosts retain the obligation without any automation edit or failover Git operation.
+
+Leaders publish small `{ "hostTag": "laptop", "timestamp": "2026-12-01T12:00:00.000Z" }` heartbeats each probe cycle and after regular sync. The worker serializes heartbeat Git work with context/declaration sync and shares its repository lock. Heartbeat commits use a temporary index based on the fetched remote tree, changing only that host's JSON, leaving the working tree, real index, local HEAD and Markdown untouched. A branch-level publication race gets one fresh-fetch retry (two attempts maximum), including a renewed higher-heartbeat check. Failed publication is reported; the desired leader retreats to `partition-standby` and attempts to disable its controlled entries. Configuration changes/unload fence pending callbacks before further commands; no new heartbeat is scheduled after demotion, disablement or exclusion. Slow CLI/Git operations can delay a cycle.
+
+**This is priority and heartbeat failure detection, not a distributed lock.** Asynchronous networks, host suspension, clock skew, automation API failures and non-atomic enable/disable calls can still cause temporary overlap. A recovered higher-priority port causes immediate retreat on the next completed probe. There is no fencing token or exactly-once Slack processing guarantee.
+
+The panel/status bar distinguish the desired role from confirmed local `activeLeader`, with higher-peer observations and CLI/sync errors. The read-only MCP tool `get_active_leader` reads the same sanitized, versioned worker snapshot from `~/.orca/scripts/bot-context-sync/failover-state.json` (`BOT_SYNC_FAILOVER_STATE` overrides the path). The launch hook supplies the current host, pull-only flag, enabled flag, priority order and configuration identity through `BOT_SYNC_*` environment variables. The MCP process validates these against the snapshot, as well as lifecycle, candidate ordering/observations, role consistency and freshness (three probe intervals, at least 60 seconds). Existing agents with outdated launch configuration must relaunch before trusting a new configuration.
+
+Missing, stale, excluded, disabled, malformed or contradictory snapshots return `status: "uncertain"` and no confirmed active leader. Automation errors may report a valid `desiredRole` but never a confirmed takeover. Online candidates are observations of higher peers and the local participant, not claims that their Slack automations are enabled; lower/unknown peers are not invented. ant/pull-only nodes perform no election observation and their local MCP state is uncertain. The tool performs no probe, election, Git operation or automation edit.
+
+Windows temporary-index cleanup retries EPERM/EBUSY three times with short delays. A deletion failure after acknowledged publication is a visible `cleanupWarning`; it never reverses that publication or forces a false demotion. Subsequent publication cycles reclaim only registered plugin-owned orphan directories under the resolved Git directory, excluding live stages and symlinks. Persistent sync-lock deletion failure is also visible and can delay later sync; inspect the warning before manual recovery.
+
+
 ## Troubleshooting
 
 - **Windows and SSH.** The plugin fills in `ProgramData`, `SystemRoot`, `USERPROFILE`/`HOME` and related variables before running git, because Windows OpenSSH exits silently without them. Git and ssh errors appear in the sync status and the plugin log (`orca plugin logs`).
@@ -216,9 +265,12 @@ orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
 orca plugin inspect . --json
+npx tsc -p .
 ```
 
 `orca plugin check` runs the worker on this computer against a stand-in host. The worker recognizes the check (Orca sets `ORCA_PLUGIN_CHECK_PANELS`; `ORCA_PLUGIN_CHECK=1` also works) and then runs no git and changes no file, so checking the plugin on a computer that uses it leaves its Orca folders alone.
+
+Tests inject CLI/probe/time/heartbeat dependencies. Git regressions use temporary local bare repositories with a test-only transport that simulates push through local object/ref updates, preserves fast-forward rejection, allows only the file protocol and never starts `git push`. No test contacts paired hosts, a real shared repository or production automations. TypeScript is checked separately; Orca loads the TypeScript sources directly without a build step.
 
 ## License
 
