@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { offersDir, readOffer } from './deploy.ts'
+import { offersDir, readOffer, removeOffer } from './deploy.ts'
 import type { SyncResult } from './git-sync.ts'
 import { writeHostManifest } from './hosts.ts'
 import { buildHostFileText } from './links.ts'
@@ -779,6 +779,8 @@ function runScript(script: string, args: string[], env: NodeJS.ProcessEnv): Prom
 
 test('Deploy proposes <persona>@<device> from the declaration, hands the secretary only a fixed command, and links the accepted bot at once', async () => {
 	const h = makeHarness()
+	// propose-bot.mjs checks a proposal's age against the real clock.
+	h.clock.now = Date.now()
 	try {
 		fs.mkdirSync(path.join(h.repoDir, '.git'))
 		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ devices: ['mac', 'ejlo'], roles: { analyst: ANALYST, alpha: { label: 'Alpha', keywords: ['Alpha'] } } }))
@@ -1012,6 +1014,35 @@ test('a proposal is dropped when no bot answered within a day, its role is gone,
 		assert.equal(again.status, 'manual')
 		assert.notEqual(readOffer(dir, 'writer')?.token, writerCommand?.token)
 		assert.equal(readOffer(dir, 'writer')?.name, 'Writer Prime@mac')
+		await worker.deactivate()
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
+})
+
+test('a handoff that returns after its proposal was withdrawn or replaced leaves it so', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const dir = offersDir(stableScriptDir(h.root))
+		// While the handoff is out, another worker (after a reload) withdraws the proposal.
+		const worker = await mountWorker({
+			default: createWorkerActivator({
+				...baseDeps(h, async () => upToDate('abc1234', h.clock.now)),
+				orcaCli: async (args) => {
+					if (args[0] === 'bot') return { bots: [{ id: 'bot_sec', name: 'Mac secretary' }] }
+					removeOffer(dir, 'analyst')
+					return { message: { id: 'msg_1' } }
+				}
+			}),
+			deactivate
+		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary' } }) } }) })
+		await settleBackground()
+		const res = await worker.request('sync.deployRole', { roleId: 'analyst' })
+		assert.equal(res.status, 'proposed', res.message)
+		assert.equal(readOffer(dir, 'analyst'), null, 'the withdrawn proposal stays withdrawn')
+		assert.equal((await worker.request('sync.status')).roles?.find((g) => g.role === 'analyst')?.deploy?.state, 'available')
 		await worker.deactivate()
 	} finally {
 		fs.rmSync(h.root, { recursive: true, force: true })

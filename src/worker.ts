@@ -1086,11 +1086,14 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					cli: deps.orcaCli ?? runOrcaCli,
 					active: () => !disposed && currentConfig === cfg && !gitRunning
 				})
+				// While the handoff was out, the plugin may have reloaded and the proposal been cancelled or replaced:
+				// touch it only while it is still this one.
+				const stillThis = (): boolean => !disposed && readOffer(offerDir, role.id)?.token === offer.token
 				if (handoff.status === 'exists') {
-					removeOffer(offerDir, role.id)
+					if (stillThis()) removeOffer(offerDir, role.id)
 					return { status: 'error', message: handoff.message }
 				}
-				if (handoff.status === 'delivered') {
+				if (handoff.status === 'delivered' && stillThis()) {
 					// The secretary already has the command; a failed note about it must not read as a failed deploy.
 					try {
 						writeOffer(offerDir, { ...offer, via: 'secretary', ...(handoff.to ? { deliveredTo: handoff.to } : {}) })

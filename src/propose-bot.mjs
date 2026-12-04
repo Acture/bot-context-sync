@@ -21,11 +21,19 @@ const FIELD_MAX = { purpose: 240, watches: 400, does: 400, reports: 400 }
 const OPTIONAL_FIELDS = ['watches', 'does', 'reports']
 const oneLine = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max && !/\p{Cc}/u.test(value)
 
-/** The proposal's files: lower-case ID plus a hash of the exact ID, as deploy.ts names them. */
+/** A proposal older than this is not shown (the plugin drops it too; this holds while the plugin is stopped). */
+const OFFER_TTL_MS = 24 * 60 * 60 * 1000
+
+/** The proposal's files: lower-case ID plus a hash of the exact ID, per command (token) for the claim and answer, as deploy.ts names them. */
 export function offerFiles(scriptDir, roleId) {
 	const key = `${roleId.toLowerCase()}-${createHash('sha256').update(roleId).digest('hex').slice(0, 8)}`
 	const dir = path.join(scriptDir, 'offers')
-	return { dir, offer: path.join(dir, `offer-${key}.json`), result: path.join(dir, `result-${key}.json`), claim: (token) => path.join(dir, `claim-${key}-${token}`) }
+	return {
+		dir,
+		offer: path.join(dir, `offer-${key}.json`),
+		result: (token) => path.join(dir, `result-${key}-${token}.json`),
+		claim: (token) => path.join(dir, `claim-${key}-${token}`)
+	}
 }
 
 /** Claim this command once, atomically: false when it already ran (or runs). A folder that cannot be written claims nothing. */
@@ -51,7 +59,7 @@ function readJson(file) {
 /** The pending proposal for `roleId` made with `token`, or null (missing, malformed, or replaced). */
 export function readOffer(file, roleId, token) {
 	const offer = readJson(file)
-	if (!offer || offer.version !== 1 || offer.roleId !== roleId || offer.token !== token) return null
+	if (!offer || offer.version !== 1 || offer.roleId !== roleId || offer.token !== token || typeof offer.createdAt !== 'number') return null
 	if (!oneLine(offer.name, 64) || !oneLine(offer.purpose, FIELD_MAX.purpose)) return null
 	for (const key of OPTIONAL_FIELDS) {
 		if (offer[key] !== undefined && !oneLine(offer[key], FIELD_MAX[key])) return null
@@ -158,18 +166,22 @@ export async function propose({ scriptDir, argv, env = process.env, run = runOrc
 	if (!offer) {
 		return { exitCode: 0, message: `Nothing to do: no pending deploy of ${roleId} matches this command (it was deployed, cancelled or replaced by a newer one).` }
 	}
+	if (now() - offer.createdAt > OFFER_TTL_MS) {
+		return { exitCode: 0, message: `Nothing to do: the deploy of ${roleId} this command belongs to expired; press Deploy in Bot Sync again if it is still wanted.` }
+	}
+	const resultFile = files.result(token)
 	// Each command runs Orca at most once, whatever the outcome: a run that timed out may still have
 	// shown a card. Try again in the panel makes a new command.
 	if (!claim(files.claim(token), now)) {
-		const earlier = readJson(files.result)
+		const earlier = readJson(resultFile)
 		return earlier && earlier.token === token && earlier.offered === true
 			? { exitCode: 0, message: `Already proposed the ${roleId} role bot; the card is in the chat where it was run. Nothing else to do.` }
 			: { exitCode: 1, message: `This command already ran; press Try again in Bot Sync for a new one if no card appeared. Nothing else to do.` }
 	}
 	const finish = (answer, exitCode) => {
-		const saved = writeResult(files.result, { version: 1, token, offered: answer.offered, message: answer.message, ...(answer.code ? { code: answer.code } : {}), at: now() })
+		const saved = writeResult(resultFile, { version: 1, token, offered: answer.offered, message: answer.message, ...(answer.code ? { code: answer.code } : {}), at: now() })
 		const said = spoken(roleId, answer)
-		return { exitCode, message: saved ? said : `${said} (The panel could not be told: ${files.result} is not writable.)` }
+		return { exitCode, message: saved ? said : `${said} (The panel could not be told: ${resultFile} is not writable.)` }
 	}
 	if (!String(env.ORCA_AGENT_SESSION_ID ?? '').trim()) {
 		return finish({ offered: false, code: 'not_in_bot_chat', message: "Run this from a bot's chat in Orca: only a bot can propose a new bot to its owner." }, 2)

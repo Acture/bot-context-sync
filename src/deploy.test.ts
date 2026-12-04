@@ -156,17 +156,27 @@ test('proposals are stored per role, results count only for their own token, and
 		writeOffer(dir, offer())
 		assert.deepEqual(readOffer(dir, 'analyst'), offer())
 		assert.equal(readOffer(dir, 'Analyst'), null)
-		fs.writeFileSync(files.result, JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.\u0007', at: 5 }))
+		fs.writeFileSync(files.result(TOKEN), JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.\u0007', at: 5 }))
 		assert.deepEqual(readOfferResult(dir, 'analyst', TOKEN), { version: 1, token: TOKEN, offered: true, message: 'Shown.', at: 5 })
 		assert.equal(readOfferResult(dir, 'analyst', 'f'.repeat(32)), null)
-		// The same proposal again keeps its result and claim; a new one (new token) drops both.
-		const claim = path.join(dir, `${files.claimPrefix}${TOKEN}`)
-		fs.writeFileSync(claim, '1')
+		// The same proposal again keeps its result and claim.
+		fs.writeFileSync(files.claim(TOKEN), '1')
 		writeOffer(dir, offer({ via: 'secretary', deliveredTo: 'Mac secretary' }))
-		assert.ok(readOfferResult(dir, 'analyst', TOKEN) && fs.existsSync(claim))
-		writeOffer(dir, offer({ token: 'f'.repeat(32) }))
+		assert.ok(readOfferResult(dir, 'analyst', TOKEN) && fs.existsSync(files.claim(TOKEN)))
+		// A replacement that cannot be written leaves the shown proposal and its answer as they were.
+		const blocker = `${files.offer}.tmp-${process.pid}`
+		fs.mkdirSync(blocker)
+		assert.throws(() => writeOffer(dir, offer({ token: 'f'.repeat(32) })))
+		fs.rmdirSync(blocker)
+		assert.equal(readOffer(dir, 'analyst')?.token, TOKEN)
+		assert.equal(readOfferResult(dir, 'analyst', TOKEN)?.offered, true)
+		// A new proposal drops older answers and claims, but never its own answer, which can arrive at once.
+		const next = 'f'.repeat(32)
+		fs.writeFileSync(files.result(next), JSON.stringify({ version: 1, token: next, offered: true, message: 'Fast.', at: 6 }))
+		writeOffer(dir, offer({ token: next }))
 		assert.equal(readOfferResult(dir, 'analyst', TOKEN), null)
-		assert.equal(fs.existsSync(claim), false)
+		assert.equal(fs.existsSync(files.claim(TOKEN)), false)
+		assert.equal(readOfferResult(dir, 'analyst', next)?.message, 'Fast.')
 		// IDs that differ only in letter case never share a file, even on a case-insensitive file system.
 		assert.notEqual(offerPaths(dir, 'Analyst').offer.toLowerCase(), files.offer.toLowerCase())
 		writeOffer(dir, offer({ roleId: 'Analyst', token: 'e'.repeat(32) }))
@@ -179,7 +189,7 @@ test('proposals are stored per role, results count only for their own token, and
 		assert.deepEqual(listOffers(dir).map((o) => o.roleId), ['analyst'])
 		assert.equal(readOffer(dir, '../analyst'), null)
 		assert.throws(() => removeOffer(dir, '..\\..\\x'), /Not a role ID/)
-		fs.writeFileSync(path.join(dir, `${files.claimPrefix}${'f'.repeat(32)}`), '1')
+		fs.writeFileSync(files.claim('f'.repeat(32)), '1')
 		removeOffer(dir, 'analyst')
 		assert.deepEqual(listOffers(dir), [])
 		assert.deepEqual(fs.readdirSync(dir).sort(), ['offer-broken.json', 'offer-other.json'])
@@ -195,7 +205,8 @@ test('the handed-over command quotes Windows and POSIX paths for every shell and
 	)
 	assert.equal(proposeCommand('/home/ada/.orca/scripts/bot-context-sync/propose-bot.mjs', 'analyst', TOKEN), `node "/home/ada/.orca/scripts/bot-context-sync/propose-bot.mjs" analyst ${TOKEN}`)
 	assert.equal(proposeCommand('\\\\server\\share\\.orca\\propose-bot.mjs', 'analyst', TOKEN), `node "//server/share/.orca/propose-bot.mjs" analyst ${TOKEN}`)
-	for (const bad of ['C:\\Users\\$me\\p.mjs', 'C:\\Users\\100%\\p.mjs', 'C:\\Users\\a"b\\p.mjs', '/home/a`b/p.mjs', '/home/wow!/p.mjs', 'relative/p.mjs']) {
+	// On POSIX a backslash is part of a folder name, not a separator: never turn it into another path.
+	for (const bad of ['C:\\Users\\$me\\p.mjs', 'C:\\Users\\100%\\p.mjs', 'C:\\Users\\a"b\\p.mjs', '/home/a`b/p.mjs', '/home/wow!/p.mjs', 'relative/p.mjs', '/home/ada\\team/p.mjs']) {
 		assert.equal(proposeCommand(bad, 'analyst', TOKEN), null, bad)
 	}
 	assert.equal(proposeCommand('/p.mjs', '../x', TOKEN), null)
@@ -257,7 +268,7 @@ test('propose-bot.mjs passes the declaration to orca bot create --offer as plain
 		const calls = (): { argv: string[]; session: string | null }[] =>
 			fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
 		// Text a shell or the CLI's flag parser would misread, if it ever reached one.
-		const tricky = offer({ purpose: '--help "quoted" $(touch pwned) %PATH% & | ; `id` 中文 \\ end', watches: '-x starts with a dash', does: 'a=b=c' })
+		const tricky = offer({ purpose: '--help "quoted" $(touch pwned) %PATH% & | ; `id` 中文 \\ end', watches: '-x starts with a dash', does: 'a=b=c', createdAt: Date.now() })
 		writeOffer(dir, tricky)
 		const env = { ...process.env, ORCA_AGENT_SESSION_ID: 'session-1', ORCA_CLI_COMMAND: fake, FAKE_ORCA_LOG: log, FAKE_ORCA_ANSWER: 'offered' }
 
@@ -283,8 +294,8 @@ test('propose-bot.mjs passes the declaration to orca bot create --offer as plain
 		assert.equal(calls().length, 1)
 
 		// Outside a bot's chat Orca cannot show a card: say so, without asking it.
-		const next = (letter: string): string => {
-			writeOffer(dir, offer({ token: letter.repeat(32) }))
+		const next = (letter: string, createdAt = Date.now()): string => {
+			writeOffer(dir, offer({ token: letter.repeat(32), createdAt }))
 			return letter.repeat(32)
 		}
 		const second = next('b')
@@ -322,6 +333,12 @@ test('propose-bot.mjs passes the declaration to orca bot create --offer as plain
 		const both = await Promise.all([1, 2].map(() => run(process.execPath, [script, 'analyst', sixth], env)))
 		assert.ok(both.some((r) => r.code === 0), JSON.stringify(both))
 		assert.equal(calls().length, 4)
+		// A proposal older than a day is not shown, even while the plugin is stopped and cannot drop it.
+		const dayOld = next('9', Date.now() - 25 * 60 * 60 * 1000)
+		const expired = await run(process.execPath, [script, 'analyst', dayOld], env)
+		assert.equal(expired.code, 0)
+		assert.match(expired.stdout, /Nothing to do: the deploy of analyst this command belongs to expired/)
+		assert.equal(calls().length, 4)
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
@@ -350,7 +367,7 @@ test('the exact handed-over command runs in cmd and PowerShell on Windows, and i
 			: [['sh', (line) => run(line, [], env, true)]]
 		for (const [i, [shell, exec]] of shells.entries()) {
 			const token = `${i}`.repeat(32)
-			writeOffer(dir, offer({ token }))
+			writeOffer(dir, offer({ token, createdAt: Date.now() }))
 			const line = proposeCommand(script, 'analyst', token)
 			assert.ok(line, script)
 			const res = await exec(line)

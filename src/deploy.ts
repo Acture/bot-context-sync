@@ -162,17 +162,26 @@ function fileKey(roleId: string): string {
 	return `${roleId.toLowerCase()}-${createHash('sha256').update(roleId).digest('hex').slice(0, 8)}`
 }
 
-/** The files of `roleId`'s proposal: the proposal, propose-bot.mjs's answer, and the prefix of its per-command claims. */
-export function offerPaths(dir: string, roleId: string): { offer: string; result: string; claimPrefix: string } {
+/**
+ * The files of `roleId`'s proposal: the proposal itself, and per command (`token`) the claim
+ * propose-bot.mjs makes before asking Orca (each command asks once) and the answer it writes.
+ * Per-token names mean cleaning up an older command can never touch a newer one's answer.
+ */
+export function offerPaths(dir: string, roleId: string): { offer: string; result: (token: string) => string; claim: (token: string) => string } {
 	const key = fileKey(roleId)
-	return { offer: path.join(dir, `offer-${key}.json`), result: path.join(dir, `result-${key}.json`), claimPrefix: `claim-${key}-` }
+	return {
+		offer: path.join(dir, `offer-${key}.json`),
+		result: (token) => path.join(dir, `result-${key}-${token}.json`),
+		claim: (token) => path.join(dir, `claim-${key}-${token}`)
+	}
 }
 const offerFile = (dir: string, roleId: string): string => offerPaths(dir, roleId).offer
-const resultFile = (dir: string, roleId: string): string => offerPaths(dir, roleId).result
 
-/** Remove the claims propose-bot.mjs made for `roleId`'s commands (each command runs Orca at most once). */
-function removeClaims(dir: string, roleId: string): void {
-	const { claimPrefix } = offerPaths(dir, roleId)
+/** Remove the answers and claims of `roleId`'s commands, except those of `keep`. */
+function removeCommandFiles(dir: string, roleId: string, keep?: string): void {
+	const { result, claim } = offerPaths(dir, roleId)
+	const kept = keep ? [path.basename(result(keep)), path.basename(claim(keep))] : []
+	const [resultPrefix, claimPrefix] = [path.basename(result('')), path.basename(claim(''))].map((name) => name.replace(/\.json$/, ''))
 	let names: string[]
 	try {
 		names = fs.readdirSync(dir)
@@ -180,7 +189,7 @@ function removeClaims(dir: string, roleId: string): void {
 		return
 	}
 	for (const name of names) {
-		if (name.startsWith(claimPrefix)) fs.rmSync(path.join(dir, name), { force: true })
+		if ((name.startsWith(resultPrefix) || name.startsWith(claimPrefix)) && !kept.includes(name)) fs.rmSync(path.join(dir, name), { force: true })
 	}
 }
 
@@ -231,16 +240,16 @@ function writeAtomically(file: string, text: string): void {
 	}
 }
 
-/** Write the pending proposal for its role; the answer and claims of an earlier proposal are dropped. */
+/**
+ * Write the pending proposal for its role. Only once it is in place are the answers and claims of
+ * older commands dropped, so a failed write leaves the previous proposal whole, and this proposal's
+ * own answer (which can arrive at once) is never touched.
+ */
 export function writeOffer(dir: string, offer: Offer): void {
 	fs.mkdirSync(dir, { recursive: true })
 	if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`Refusing to write offers through a link: ${dir}`)
-	const previous = readOffer(dir, offer.roleId)
-	if (previous?.token !== offer.token) {
-		fs.rmSync(resultFile(dir, offer.roleId), { force: true })
-		removeClaims(dir, offer.roleId)
-	}
 	writeAtomically(offerFile(dir, offer.roleId), `${JSON.stringify(offer, null, 2)}\n`)
+	removeCommandFiles(dir, offer.roleId, offer.token)
 }
 
 /** The pending proposal for `roleId`, or null (none, malformed, or not a role ID). */
@@ -276,9 +285,10 @@ export function listOffers(dir: string): Offer[] {
 
 /** What propose-bot.mjs reported for exactly this proposal (`token`), or null. */
 export function readOfferResult(dir: string, roleId: string, token: string): OfferResult | null {
+	if (!TOKEN.test(token)) return null
 	let file: string
 	try {
-		file = resultFile(dir, roleId)
+		file = offerPaths(dir, roleId).result(token)
 	} catch {
 		return null
 	}
@@ -290,8 +300,7 @@ export function readOfferResult(dir: string, roleId: string, token: string): Off
 
 export function removeOffer(dir: string, roleId: string): void {
 	fs.rmSync(offerFile(dir, roleId), { force: true })
-	fs.rmSync(resultFile(dir, roleId), { force: true })
-	removeClaims(dir, roleId)
+	removeCommandFiles(dir, roleId)
 }
 
 /** Names and modification times of a folder's entries (of `inner` in each, when given): changes when they do. */
@@ -321,7 +330,11 @@ export function folderSignature(dir: string, inner?: string): string {
  * null when the path holds a character one of them would expand (`"`, `$`, backtick, `%`, `!`).
  */
 export function proposeCommand(scriptPath: string, roleId: string, token: string): string | null {
-	const file = scriptPath.replace(/\\/g, '/')
+	// A Windows path (a drive or `\\server\share`) takes forward slashes. A POSIX path keeps every
+	// character, and a backslash in it is a character shells read differently, so it is refused.
+	const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(scriptPath)
+	if (!windows && scriptPath.includes('\\')) return null
+	const file = windows ? scriptPath.replace(/\\/g, '/') : scriptPath
 	// Absolute on Windows (`C:/`, `//server/share`) or POSIX (`/`).
 	if (!/^(?:[A-Za-z]:\/|\/)/.test(file) || /[\p{Cc}"$`%!]/u.test(file) || roleIdProblem(roleId) || !TOKEN.test(token)) return null
 	return `node "${file}" ${roleId} ${token}`
@@ -351,7 +364,7 @@ export function describeDeploy(options: {
 	if (offer) {
 		const common = { name: offer.name, since: offer.createdAt, via: offer.via, ...(command ? { command } : {}) }
 		if (result?.offered === true) {
-			return { ...common, state: 'offered', message: `The card is waiting in ${offer.deliveredTo ?? "a bot's"} chat. Press Create bot there (keep the name, or keep the role's keyword in it); the bot is linked here as soon as it exists.` }
+			return { ...common, state: 'offered', message: `The card is waiting in ${offer.deliveredTo ?? "a bot's"} chat. Press Create bot there and keep the proposed name (a name this role does not recognize is not linked); the bot is linked here as soon as it exists.` }
 		}
 		if (result) return { ...common, state: 'refused', message: result.message || 'Orca did not show the card.' }
 		return {
