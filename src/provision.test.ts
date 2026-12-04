@@ -1,3 +1,5 @@
+import './git-test-support.mjs'
+import { removeGitFixture } from './git-test-files.ts'
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -23,11 +25,11 @@ test('legacy declarations still parse, and provisioning fields are typed and hos
 	assert.throws(() => parseDeclaration({ ...alpha, desiredOn: ['stranger'] }, []))
 })
 
-const declaration = { ...alpha, desiredOn: ['mac', 'ejlo'], watches: 'Weekly reports' }
+const declaration = { ...alpha, desiredOn: ['mac', 'backup'], watches: 'Weekly reports' }
 const exec = promisify(execFile)
 
 test('fleet insertion keeps existing property order and nested bytes without mistaking prose for JSON keys', () => {
-	const old = '{"9":9,"1":1,"extra":{"roles":{"do-not-touch": ["} [ \\\"roles\\\""]}},"r\\u006fles":{"legacy":["Legacy"]},"hosts":{"ejlo":{}}}\n'
+	const old = '{"9":9,"1":1,"extra":{"roles":{"do-not-touch": ["} [ \\\"roles\\\""]}},"r\\u006fles":{"legacy":["Legacy"]},"hosts":{"backup":{}}}\n'
 	const next = appendFleetRole(old, declaration)
 	assert.ok(next.startsWith(old.slice(0, old.indexOf('},"hosts"')) + ',\n'))
 	assert.deepEqual(JSON.parse(next).extra, JSON.parse(old).extra)
@@ -45,7 +47,7 @@ async function fixture() {
 		const g = async (cwd: string, args: string[], index?: string) => (await exec('git', ['-C', cwd, ...args], {
 			env: { ...process.env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' }
 		})).stdout
-		const base = '{\n  "devices": ["mac", "ejlo"],\n  "extra": {"important":true},\n  "roles": {"legacy":["Legacy"]},\n  "hosts": {}\n}\n'
+		const base = '{\n  "devices": ["mac", "backup"],\n  "extra": {"important":true},\n  "roles": {"legacy":["Legacy"]},\n  "hosts": {}\n}\n'
 		fs.writeFileSync(path.join(source, 'fleet.json'), base)
 		fs.writeFileSync(path.join(source, 'unrelated.md'), '# original\n')
 		await g(source, ['init', '-b', 'main'])
@@ -56,7 +58,7 @@ async function fixture() {
 		const git = (args: string[], _network?: boolean, index?: string) => g(checkout, args, index)
 		return { root, bare, checkout, base, git, g }
 	} catch (error) {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 		throw error
 	}
 }
@@ -67,7 +69,7 @@ test('Add Role commits only its declaration and missing skeleton; ambiguous deli
 		const dir = path.join(checkout, 'bots', 'analyst')
 		fs.mkdirSync(dir, { recursive: true })
 		fs.writeFileSync(path.join(dir, 'rules.md'), 'my existing rules\n')
-		fs.writeFileSync(path.join(dir, 'memory.ejlo.md'), 'another device already made this\n')
+		fs.writeFileSync(path.join(dir, 'memory.backup.md'), 'another device already made this\n')
 		fs.writeFileSync(path.join(checkout, 'unrelated.md'), '# dirty\n')
 		let local = 0
 		const opts = { repoDir: checkout, declaration, localCommit: () => { local += 1 } }
@@ -90,14 +92,14 @@ test('Add Role commits only its declaration and missing skeleton; ambiguous deli
 		])
 		assert.equal(await git(['diff', '--cached', '--name-only']), '')
 		assert.equal(fs.readFileSync(path.join(dir, 'rules.md'), 'utf8'), 'my existing rules\n')
-		assert.equal(fs.readFileSync(path.join(dir, 'memory.ejlo.md'), 'utf8'), 'another device already made this\n')
+		assert.equal(fs.readFileSync(path.join(dir, 'memory.backup.md'), 'utf8'), 'another device already made this\n')
 		assert.equal(fs.readFileSync(path.join(checkout, 'unrelated.md'), 'utf8'), '# dirty\n')
 		const fleet = JSON.parse(fs.readFileSync(path.join(checkout, 'fleet.json'), 'utf8'))
 		assert.deepEqual(Object.keys(fleet), ['devices', 'extra', 'roles', 'hosts'])
 		assert.deepEqual(Object.keys(fleet.roles), ['legacy', 'analyst'])
 		assert.equal((await syncDeclaration({ ...opts, call })).published, true)
 		assert.equal((await syncDeclaration({ ...opts, call })).published, false)
-	} finally { fs.rmSync(root, { recursive: true, force: true }) }
+	} finally { removeGitFixture(root) }
 })
 
 test('Add Role refuses existing dirty fleet, staged changes, locks and a concurrent fleet edit', async () => {
@@ -125,7 +127,7 @@ test('Add Role refuses existing dirty fleet, staged changes, locks and a concurr
 		assert.equal(fs.readFileSync(fleetFile, 'utf8'), `${base} `)
 		assert.equal(fs.existsSync(path.join(checkout, 'bots')), false)
 		assert.equal(fs.existsSync(lock), false)
-	} finally { fs.rmSync(root, { recursive: true, force: true }) }
+	} finally { removeGitFixture(root) }
 })
 
 test('Add Role accepts a fleet.json that differs from its CRLF checkout only in line endings', async () => {
@@ -152,7 +154,7 @@ test('Add Role accepts a fleet.json that differs from its CRLF checkout only in 
 		await assert.rejects(syncDeclaration({ repoDir: checkout, declaration: { ...declaration, roleId: 'other' }, call: git, localCommit: () => assert.fail('unexpected commit') }), /fleet.json has local changes/)
 		assert.equal(await git(['rev-parse', 'HEAD']), head)
 		assert.equal(fs.readFileSync(fleetFile, 'utf8'), changed)
-	} finally { fs.rmSync(root, { recursive: true, force: true }) }
+	} finally { removeGitFixture(root) }
 })
 
 test('planning rejects secret-bearing fleet content, case collisions and symlink or junction paths', async () => {
@@ -171,5 +173,5 @@ test('planning rejects secret-bearing fleet content, case collisions and symlink
 		fs.unlinkSync(bots)
 		fs.mkdirSync(path.join(bots, 'Analyst'), { recursive: true })
 		assert.throws(() => planDeclaration(checkout, null, declaration), /Case-insensitive path collision/)
-	} finally { fs.rmSync(root, { recursive: true, force: true }) }
+	} finally { removeGitFixture(root) }
 })

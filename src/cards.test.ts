@@ -4,8 +4,8 @@ import { parseConfig } from './config.ts'
 
 const routes = {
 	mac: { secretary: 'Mac secretary' },
-	amdac: { secretary: 'Win secretary', server: 'Win AC' },
-	ejlo: { secretary: 'EJLO secretary', server: 'Win Backup' },
+	desktop: { secretary: 'Win secretary', server: 'Win AC' },
+	backup: { secretary: 'Backup secretary', server: 'Win Backup' },
 	offline: { secretary: 'No secretary', server: 'Offline' },
 	missing: { secretary: '--room', server: 'Invalid' },
 	uncertain: { secretary: 'Secretary', server: 'Uncertain' }
@@ -20,7 +20,7 @@ const roster = {
 	bots: [
 		{ id: 'bot_mac', name: 'Mac secretary' },
 		{ id: 'bot_win', name: 'Win secretary', server: { on: 'Win AC' } },
-		{ id: 'bot_backup', name: 'EJLO secretary', server: { on: 'Win Backup' } },
+		{ id: 'bot_backup', name: 'Backup secretary', server: { on: 'Win Backup' } },
 		{ id: 'bot_exists', name: 'A Risk bot', server: { on: 'Win Backup' } },
 		{ id: 'bot_uncertain', name: 'Secretary', server: { on: 'Uncertain' } }
 	],

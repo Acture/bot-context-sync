@@ -12,14 +12,18 @@ class CliError extends Error {
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const codeValue = (value: unknown): string => typeof value === 'string' && /^[a-zA-Z0-9_]+$/.test(value) ? value : 'invalid_cli_response'
 
-export const runOrcaCli: OrcaCli = (args) => new Promise((resolve, reject) => {
-	const command = process.env.ORCA_CLI_COMMAND || 'orca'
-	const env = { ...process.env }
-	// Pin the local carrier explicitly; a desktop plugin never borrows an inherited agent identity.
+export function localCliOptions(args: string[], baseEnv: NodeJS.ProcessEnv = process.env): { args: string[]; env: NodeJS.ProcessEnv } {
+	const env = { ...baseEnv }
 	for (const key of Object.keys(env)) {
 		if (/^ORCA_(ENVIRONMENT|PAIRING_CODE|(?:AGENT|TERMINAL|PANE|BOT|WORKER|SESSION)(?:_|$))/i.test(key)) delete env[key]
 	}
-	execFile(command, [...args, '--environment', 'local', '--json'], { env, timeout: 25_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
+	return { args: [...args, ...(args[0] === 'environment' && args[1] === 'list' ? [] : ['--environment', 'local']), '--json'], env }
+}
+
+export const runOrcaCli: OrcaCli = (args) => new Promise((resolve, reject) => {
+	const command = process.env.ORCA_CLI_COMMAND || 'orca'
+	const local = localCliOptions(args)
+	execFile(command, local.args, { env: local.env, windowsHide: true, timeout: 25_000, maxBuffer: 2 * 1024 * 1024 }, (error, stdout, stderr) => {
 		try {
 			const result = record(JSON.parse(stdout || stderr))
 			if (result.ok === true && !error) resolve(result.result)

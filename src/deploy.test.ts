@@ -51,7 +51,7 @@ test('a deployed bot is named <persona>@<device> after a label that maps back to
 	assert.equal(deployName(role('analyst'), 'mac', ROLES), 'Analyst@mac')
 	// "Analyst@mac" would be the analyst role's bot, so research falls back to its ID.
 	assert.equal(deployName(role('research'), 'mac', ROLES), 'research@mac')
-	assert.equal(deployName(role('scholar'), 'amdac', ROLES), '研究员@amdac')
+	assert.equal(deployName(role('scholar'), 'desktop', ROLES), '研究员@desktop')
 	// A label with "@" would read as a device suffix.
 	assert.equal(deployName(role('mail'), 'mac', ROLES), 'mail@mac')
 	// Neither the label nor the ID contains a keyword of the role: nothing maps back.
@@ -101,7 +101,7 @@ test('deploy is blocked by a taken name, an excluded name, another device, or a 
 	assert.equal(deployBlocker({ ...ok, roleDir: 'missing' }), null)
 	assert.match(deployBlocker({ ...ok, localBotNames: ['analyst@MAC '] }) ?? '', /A bot named Analyst@mac already exists/)
 	assert.match(deployBlocker({ ...ok, excludedName: true }) ?? '', /Bots Excluded on This Device/)
-	assert.match(deployBlocker({ ...ok, owner: 'ejlo' }) ?? '', /bot of ejlo/)
+	assert.match(deployBlocker({ ...ok, owner: 'backup' }) ?? '', /bot of backup/)
 	assert.match(deployBlocker({ ...ok, roleDir: 'missing', pullOnly: true }) ?? '', /not on this device yet/)
 	assert.equal(deployBlocker({ ...ok, roleDir: { problem: 'nope' } }), 'nope')
 })

@@ -63,6 +63,16 @@ const baseSnapshot: SyncSnapshot = {
 }
 
 export default defineCheck({
+	partition: {
+		requests: {
+			'sync.status': () => ({ ...baseSnapshot, failover: {
+				schemaVersion: 1, configurationId: 'a'.repeat(64), lifecycle: 'running', desiredRole: 'partition-standby', activeLeader: null, hostTag: 'desktop', priorityOrder: ['laptop', 'desktop'], role: 'partition-standby', enabled: true,
+				checkedAt: 1795860000000, staleAfterMs: 90_000, consecutiveFailures: 3,
+				peers: [{ hostTag: 'laptop', direct: 'unreachable', heartbeat: 'fresh' }], onlineCandidates: ['laptop', 'desktop'],
+				automationStatus: 'error', errors: ['Controlled automation update failed; check local CLI (bounded retry)']
+			} })
+		}
+	},
 	provisioning: {
 		requests: {
 			'sync.status': () => ({
@@ -86,11 +96,11 @@ export default defineCheck({
 				thisDevice: { hostTag: 'mac', label: 'Laptop', source: '.host' },
 				roles: [
 					{
-						role: 'analyst', label: 'Analyst', targets: ['mac', 'ejlo'],
+						role: 'analyst', label: 'Analyst', targets: ['mac', 'backup'],
 						deploy: { name: 'Analyst@mac', state: 'pending', since: 1795860000000, via: 'secretary', command: DEPLOY_COMMAND, message: 'Handed to Mac secretary; it shows you the card in its chat.' },
 						rows: [
 							{ device: 'mac', botName: '', words: ['本机', '待主人确认'], tone: 'pending', thisDevice: true },
-							{ device: 'ejlo', botName: 'Analyst@ejlo', words: ['共享已挂载', '.host 正常'], tone: 'ok', thisDevice: false, reportedAt: 1795850000000 }
+							{ device: 'backup', botName: 'Analyst@backup', words: ['共享已挂载', '.host 正常'], tone: 'ok', thisDevice: false, reportedAt: 1795850000000 }
 						]
 					},
 					{

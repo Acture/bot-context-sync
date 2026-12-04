@@ -7,6 +7,7 @@ declare namespace NodeJS {
 }
 
 declare const process: {
+	kill(pid: number, signal: number): boolean
 	readonly platform: NodeJS.Platform
 	readonly pid: number
 	readonly execPath: string
@@ -33,6 +34,14 @@ declare module 'node:os' {
 	export function tmpdir(): string
 }
 
+declare module 'node:net' {
+	export function createConnection(options: { host: string; port: number }): {
+		destroy(): void
+		setTimeout(ms: number, callback: () => void): void
+		once(event: 'connect' | 'error', callback: () => void): void
+	}
+}
+
 declare module 'node:path' {
 	export const sep: string
 	export function join(...paths: string[]): string
@@ -49,6 +58,7 @@ declare module 'node:path' {
 }
 
 declare module 'node:fs' {
+	export function realpathSync(p: string): string
 	export type Dirent = {
 		readonly name: string
 		isDirectory(): boolean
@@ -74,7 +84,7 @@ declare module 'node:fs' {
 	export function unlinkSync(p: string): void
 	export function linkSync(oldPath: string, newPath: string): void
 	export function copyFileSync(source: string, destination: string): void
-	export function rmSync(p: string, opts?: { recursive?: boolean; force?: boolean }): void
+	export function rmSync(p: string, opts?: { recursive?: boolean; force?: boolean; maxRetries?: number; retryDelay?: number }): void
 	export function mkdirSync(p: string, opts?: { recursive?: boolean }): string | undefined
 	export function mkdtempSync(prefix: string): string
 	export function readdirSync(p: string, opts: { withFileTypes: true }): Dirent[]

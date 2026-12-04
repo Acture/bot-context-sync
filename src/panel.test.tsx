@@ -2,6 +2,21 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel.tsx'
 import type { SyncSnapshot } from './protocol.ts'
 
+test('shows desired failover role and automation errors without claiming successful takeover', async () => {
+	const snapshot: SyncSnapshot = { hostTag: 'desktop', repoDir: '/tmp/context', pullOnly: false, intervalSeconds: 300,
+		outcome: 'synced', lastSyncAt: null, commitSha: null, message: 'Ready', conflicts: [], mounts: [], mountErrors: [], running: false,
+		failover: { schemaVersion: 1, configurationId: 'a'.repeat(64), lifecycle: 'running', desiredRole: 'partition-standby', activeLeader: null, hostTag: 'desktop', priorityOrder: ['laptop', 'desktop'], role: 'partition-standby', enabled: true,
+			checkedAt: null, staleAfterMs: 90_000, consecutiveFailures: 3, peers: [{ hostTag: 'laptop', direct: 'unreachable', heartbeat: 'fresh' }],
+			onlineCandidates: ['laptop'], automationStatus: 'error', errors: ['Controlled automation update failed'] } }
+	const view = await mount(panel, { host: mockHost({ requests: { 'sync.status': () => snapshot } }) })
+	assert.match(JSON.stringify(view.tree()), /Failover: partition-standby/)
+	assert.match(JSON.stringify(view.tree()), /Automations: error/)
+	assert.ok(view.find({ text: /laptop: direct unreachable/ }))
+	assert.ok(view.find({ text: 'Controlled automation update failed' }))
+	assert.deepEqual(view.errors, [])
+	view.unmount()
+})
+
 test('renders sync status, conflicts, and triggers sync.now cleanly', async () => {
 	let current: SyncSnapshot = {
 		hostTag: 'host-a',
@@ -122,13 +137,13 @@ test('Add Role defaults to writable devices and sends nothing until the explicit
 	const state: SyncSnapshot = {
 		hostTag: 'mac', repoDir: '/fixture', pullOnly: false, intervalSeconds: 300, outcome: 'synced', lastSyncAt: null,
 		commitSha: null, message: 'Ready', conflicts: [], mounts: [], mountErrors: [], running: false,
-		addRoleHosts: [{ tag: 'mac', pullOnly: false }, { tag: 'amdac', pullOnly: false }, { tag: 'office', pullOnly: true }]
+		addRoleHosts: [{ tag: 'mac', pullOnly: false }, { tag: 'desktop', pullOnly: false }, { tag: 'office', pullOnly: true }]
 	}
 	let sent = 0
 	const view = await mount(panel, { host: mockHost({ requests: {
 		'sync.status': () => state,
 		'sync.addRole': (input) => {
-			assert.deepEqual(input, { roleId: 'analyst', label: 'Analyst', keywords: ['Analyst', 'Reviewer'], purpose: 'Read reports.', desiredOn: ['mac', 'amdac'], defaultAgentByHost: { mac: 'codex' } })
+			assert.deepEqual(input, { roleId: 'analyst', label: 'Analyst', keywords: ['Analyst', 'Reviewer'], purpose: 'Read reports.', desiredOn: ['mac', 'desktop'], defaultAgentByHost: { mac: 'codex' } })
 			return { status: 'synced', message: 'Declared; no bot was created.' }
 		},
 		'sync.creationCards': (input) => {
@@ -139,7 +154,7 @@ test('Add Role defaults to writable devices and sends nothing until the explicit
 	} }) })
 	await view.press({ text: 'Add Role' })
 	assert.equal(view.valueOf({ label: 'office (pull-only)' }), false)
-	assert.equal(view.valueOf({ label: 'amdac' }), true)
+	assert.equal(view.valueOf({ label: 'desktop' }), true)
 	await view.type({ label: 'Role ID' }, 'analyst')
 	await view.type({ label: 'Label' }, 'Analyst')
 	await view.type({ label: 'Keywords (comma-separated)' }, 'Analyst, Reviewer')
@@ -170,7 +185,7 @@ test('Deploy proposes the bot from the role card, follows the proposal, and keep
 				rows: [{ device: 'mac', botName: '', thisDevice: true, words: ['本机', '待在本机创建'], tone: 'pending' }]
 			},
 			{
-				role: 'scout', label: 'Scout', targets: ['mac', 'ejlo'],
+				role: 'scout', label: 'Scout', targets: ['mac', 'backup'],
 				deploy: { name: 'Scout@mac', state: 'unavailable', message: 'The shared role folder is not on this device yet.' },
 				rows: [{ device: 'mac', botName: '', thisDevice: true, words: ['本机', '待在本机创建'], tone: 'pending' }]
 			}

@@ -1,3 +1,5 @@
+import './git-test-support.mjs'
+import { removeGitFixture } from './git-test-files.ts'
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
@@ -166,7 +168,7 @@ test('syncs commits from host-a to host-b and blocks secrets', async () => {
 		assert.equal(blockedRes.outcome, 'blocked')
 		fs.unlinkSync(secretFile)
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -223,7 +225,7 @@ test('pullOnly ignores local edits and rebase conflict saves .conflict file clea
 		const remoteCount = await git(['-C', hostDDir, 'rev-list', '--count', 'origin/main..HEAD'])
 		assert.equal(remoteCount, '0')
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -247,7 +249,7 @@ test('mountBotLinks wires shared symlinks and .host by role name', () => {
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot-7', 'shared')))
 		assert.match(fs.readFileSync(path.join(orcaRoot, 'bots', 'bot', '.host'), 'utf8'), /`host-a`/)
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -381,7 +383,7 @@ test('half-finished clone (HEAD -> .invalid) is moved aside and re-cloned; failu
 		})
 		assert.equal(again.outcome, 'synced', again.message)
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -416,7 +418,7 @@ test('initial clone goes through a scratch folder and refuses a non-git folder',
 		assert.match(res3.message, /^Clone failed: git exited with 128/)
 		assert.equal(fs.existsSync(path.join(root, 'never')), false)
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -496,7 +498,7 @@ test("sync commits only recent task context; rules, roster and other hosts' file
 		const pushed3 = await git(['-C', hostBDir, 'show', '--name-only', '--format=', 'origin/main'])
 		assert.equal(pushed3.trim(), 'ledger[ab].md')
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -529,7 +531,7 @@ test('conflict recovery keeps local changes under non-ASCII role folders', async
 		assert.match(backups[0] ?? '', /^conflict-backup\/host-b-\d{8}-\d{6}$/)
 		assert.notEqual(backups[0], 'conflict-backup/host-b-20200101-000000')
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -599,7 +601,7 @@ test('a path Windows cannot check out is skipped on Windows while everything els
 		remote = await remoteFiles(f.bare)
 		assert.equal(remote.includes(bad), false)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -618,7 +620,7 @@ test('files whose names Windows cannot check out are reported, never pushed', as
 		assert.ok(remote.includes('bots/alpha/log/2026-11-30-host-b.md'))
 		assert.equal(remote.includes('bots/alpha/log/2026-11-30T10:30.md'), false)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -629,7 +631,7 @@ test('a blocked secret holds back only its file: the rest is pushed and other de
 		assert.equal((await runGitSync(opts(f, f.hostADir, 'host-a'))).outcome, 'pushed')
 
 		const log = 'bots/alpha/log/2026-11-30-host-b.md'
-		writeFile(f.hostBDir, log, 'line 1\nline 2\ntoken ghp_0123456789abcdefghijABCDEFGHIJ012345\n')
+		writeFile(f.hostBDir, log, 'line 1\nline 2\ntoken ' + ['gh', 'p_', '0123456789abcdefghij', 'ABCDEFGHIJ012345'].join('') + '\n')
 		writeFile(f.hostBDir, 'bots/alpha/memory.host-b.md', 'clean memory\n')
 		writeFile(f.hostBDir, 'bots/alpha/log/notes.md', 'Worked on feat/task-queue-improvements-2026\n')
 		const res = await runGitSync(opts(f, f.hostBDir, 'host-b'))
@@ -649,7 +651,7 @@ test('a blocked secret holds back only its file: the rest is pushed and other de
 		remote = await remoteFiles(f.bare)
 		assert.ok(remote.includes(log))
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -662,7 +664,7 @@ test('an untracked file where an incoming file goes is never overwritten, even w
 
 		// host-b conflicts on shared.md, and holds an extra.md of its own that the secret check keeps untracked.
 		writeFile(f.hostBDir, 'bots/alpha/log/shared.md', '# Log\nhost-b change\n')
-		const mine = 'mine\ntoken ghp_0123456789abcdefghijABCDEFGHIJ012345\n'
+		const mine = 'mine\ntoken ' + ['gh', 'p_', '0123456789abcdefghij', 'ABCDEFGHIJ012345'].join('') + '\n'
 		writeFile(f.hostBDir, 'bots/alpha/log/extra.md', mine)
 		const res = await runGitSync(opts(f, f.hostBDir, 'host-b'))
 		assert.equal(res.outcome, 'error', res.message)
@@ -673,7 +675,7 @@ test('an untracked file where an incoming file goes is never overwritten, even w
 		assert.match(await git(['-C', f.hostBDir, 'log', '-1', '--format=%s']), /^sync\(host-b\)/)
 		assert.equal(await git(['-C', f.hostBDir, 'branch', '--list', 'conflict-backup/*']), '')
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -706,7 +708,7 @@ test('an empty shared repository works: the first device with changes creates it
 		assert.equal(back.outcome, 'pulled', back.message)
 		assert.equal(readText(path.join(f.hostADir, 'bots', 'alpha', 'log', '2026-11-30-host-b.md')), 'second\n')
 	} finally {
-		fs.rmSync(root, { recursive: true, force: true })
+		removeGitFixture(root)
 	}
 })
 
@@ -740,7 +742,7 @@ test('a shared repository whose default branch is not main', async () => {
 		assert.deepEqual((await remoteFiles(bare2, 'master')).sort(), ['bots/alpha/log/2026-11-30-host-a.md', 'bots/alpha/log/2026-11-30-host-b.md'])
 		assert.equal(await git(['--git-dir', bare2, 'branch', '--list', 'main']), '')
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -768,7 +770,7 @@ test('a failing commit never stops pulling and leaves nothing staged', async () 
 		const again = await runGitSync(opts(f, f.hostBDir, 'host-b'))
 		assert.equal(again.outcome, 'pushed', again.message)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -789,7 +791,7 @@ test('without a git identity, sync commits are made as the device', async () => 
 			assert.match((res.notes ?? []).join('\n'), /no user\.name\/user\.email/)
 		}
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -807,7 +809,7 @@ test('a large batch of changes commits without hitting command-line or output li
 		assert.equal(remote.filter((p) => p.startsWith('bots/alpha/log/batch/')).length, 1500)
 		assert.ok(remote.includes('bots/alpha/log/big.md'))
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -826,7 +828,7 @@ test('a repoDir with a trailing separator clones; a URL setting that differs fro
 		assert.match(warning, /differs from the origin/)
 		assert.equal(warning.includes('TOKEN'), false)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -857,7 +859,7 @@ test('a rebase that fails without a conflict is aborted and reported; nothing is
 		assert.equal(resumed.outcome, 'pushed', resumed.message)
 		assert.match((resumed.notes ?? []).join('\n'), /aborted a rebase left over/)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -875,7 +877,7 @@ test('a health check that fails for another reason never moves the clone aside',
 			[]
 		)
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
 
@@ -909,6 +911,6 @@ test('a broken clone that cannot be moved aside keeps the fresh clone for the ne
 		const backups = fs.readdirSync(f.root).filter((n) => n.startsWith('shared-sync.broken-'))
 		assert.equal(fs.readFileSync(path.join(f.root, backups[0] ?? '', 'local-note.md'), 'utf8'), 'keep me\n')
 	} finally {
-		fs.rmSync(f.root, { recursive: true, force: true })
+		removeGitFixture(f.root)
 	}
 })
