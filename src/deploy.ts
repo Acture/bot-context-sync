@@ -312,6 +312,18 @@ export function removeOffer(dir: string, roleId: string): void {
 	removeCommandFiles(dir, roleId)
 }
 
+/**
+ * Whether a bot has claimed the command of `token` without an answer yet: it may be asking Orca right
+ * now. Withdrawing the proposal then cannot stop that card, because Orca cannot take back a card it shows.
+ */
+export function commandInFlight(dir: string, roleId: string, token: string): boolean {
+	try {
+		return fs.existsSync(offerPaths(dir, roleId).claim(token)) && readOfferResult(dir, roleId, token) === null
+	} catch {
+		return false
+	}
+}
+
 /** Names and modification times of a folder's entries (of `inner` in each, when given): changes when they do. */
 export function folderSignature(dir: string, inner?: string): string {
 	let names: string[]

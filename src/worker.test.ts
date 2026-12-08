@@ -949,10 +949,18 @@ test('Deploy without a secretary route waits for its command; Cancel withdraws i
 		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).status, 'pending')
 		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst', resend: true })).command, command(2))
 
-		assert.equal((await worker.request('sync.cancelDeploy', { roleId: 'analyst' })).status, 'cancelled')
+		// A bot already claimed this command and may be asking Orca: Cancel says that card cannot be stopped.
+		const dir = offersDir(stableScriptDir(h.root))
+		fs.writeFileSync(offerPaths(dir, 'analyst').claim(`${2}`.padStart(32, 'c')), '1')
+		const cancelled = await worker.request('sync.cancelDeploy', { roleId: 'analyst' })
+		assert.equal(cancelled.status, 'cancelled')
+		assert.match(cancelled.message, /a bot was already running its command, so Orca may still show that card/)
 		assert.deepEqual(await deployOf(), { name: 'Analyst@mac', state: 'available' })
 		assert.equal((await worker.request('sync.cancelDeploy', { roleId: '../../outside' })).status, 'error')
 		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).command, command(3))
+		// Nothing claimed this one: withdrawing it stops its command.
+		assert.match((await worker.request('sync.cancelDeploy', { roleId: 'analyst' })).message, /^Withdrawn: the handed-over command now does nothing/)
+		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).command, command(4))
 
 		// The owner accepted the card, but the new bot folder already holds a real `shared` folder.
 		const botDir = path.join(h.root, 'bots', 'analyst-mac')

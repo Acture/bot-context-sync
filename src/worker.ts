@@ -9,6 +9,7 @@ import { failoverStatePath, writeFailoverState } from './failover-state.ts'
 import { readFleetFile, resolveConfig, targetHosts } from './fleet.ts'
 import { runOrcaCli, sendCreationCards, sendDeployHandoff, type OrcaCli } from './cards.ts'
 import {
+	commandInFlight,
 	createRoleDir,
 	deployBlocker,
 	deployBody,
@@ -1245,10 +1246,16 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			if (deploying) return { status: 'error', message: 'A deploy is being sent; try again in a moment.' }
 			try {
 				const had = readOffer(offerDir, input.roleId)
+				// A bot that already claimed the command may be asking Orca right now; that card cannot be recalled.
+				const inFlight = had !== null && commandInFlight(offerDir, had.roleId, had.token)
 				removeOffer(offerDir, input.roleId)
 				return {
 					status: 'cancelled',
-					message: had ? 'Withdrawn: the handed-over command now does nothing. If a card is already in the chat, dismiss it there.' : 'Nothing was pending.'
+					message: !had
+						? 'Nothing was pending.'
+						: inFlight
+							? 'Withdrawn, but a bot was already running its command, so Orca may still show that card. Dismiss it there; nothing is created unless you press Create bot.'
+							: 'Withdrawn: the handed-over command now does nothing. If a card is already in the chat, dismiss it there.'
 				}
 			} catch (err) {
 				return { status: 'error', message: err instanceof Error ? err.message : String(err) }
