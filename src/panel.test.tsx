@@ -1,6 +1,6 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel.tsx'
-import type { SyncSnapshot } from './protocol.ts'
+import type { DeployResult, SyncSnapshot } from './protocol.ts'
 
 test('shows desired failover role and automation errors without claiming successful takeover', async () => {
 	const snapshot: SyncSnapshot = { hostTag: 'desktop', repoDir: '/tmp/context', pullOnly: false, intervalSeconds: 300,
@@ -200,11 +200,13 @@ test('Deploy proposes the bot from the role card, follows the proposal, and keep
 		}]
 	}
 	const asked: unknown[] = []
+	const manualReason = "No secretary for this device is set in Creation Card Routes. Run the command below from a bot's chat on this device (for example your secretary's) to show the card."
+	let deployAnswer: DeployResult = { status: 'proposed', message: 'Handed to Mac secretary.', command }
 	const view = await mount(panel, { host: mockHost({ requests: {
 		'sync.status': () => base,
 		'sync.deployRole': (input) => {
 			asked.push(['deploy', input])
-			return { status: 'proposed', message: 'Handed to Mac secretary.', command }
+			return deployAnswer
 		},
 		'sync.cancelDeploy': (input) => {
 			asked.push(['cancel', input])
@@ -236,11 +238,22 @@ test('Deploy proposes the bot from the role card, follows the proposal, and keep
 	await view.press({ text: 'Resend offer' })
 	await view.press({ text: 'Cancel' })
 	assert.deepEqual(asked.slice(1), [['deploy', { roleId: 'analyst', resend: true }], ['cancel', { roleId: 'analyst' }]])
+	// The withdrawal is confirmed once the proposal is gone.
+	assert.equal(view.find({ text: 'Withdrawn.' }), null)
+	await view.post('sync.stateChanged', base)
 	assert.ok(view.find({ text: 'Withdrawn.' }))
 
-	// Without a route the owner runs the command: it is shown open.
-	await view.post('sync.stateChanged', { ...pending, roles: [{ ...pending.roles![0], deploy: { ...pending.roles![0].deploy!, via: 'manual' } }] })
+	// Without a route the owner runs the command: it is shown open, with why it was not handed over.
+	deployAnswer = { status: 'manual', message: manualReason, command }
+	await view.press({ text: 'Deploy to this device' })
+	const manual = { ...pending.roles![0].deploy!, via: 'manual' as const, message: "Run the command below from a bot's chat on this device (for example your secretary's) to show the card." }
+	await view.post('sync.stateChanged', { ...pending, roles: [{ ...pending.roles![0], deploy: manual }] })
 	assert.equal(view.valueOf({ label: "Run this from a bot's chat on this device" }), command)
+	assert.ok(view.find({ text: manualReason }))
+	// Once Orca shows the card, the saved instruction to run the command is gone.
+	await view.post('sync.stateChanged', { ...pending, roles: [{ ...pending.roles![0], deploy: { ...manual, state: 'offered', message: 'The card is waiting in the chat of the bot that ran the command.' } }] })
+	assert.equal(view.find({ text: manualReason }), null)
+	assert.ok(view.find({ text: 'The card is waiting in the chat of the bot that ran the command.' }))
 	assert.deepEqual(view.errors, [])
 	assert.deepEqual(view.warnings, [])
 	assert.deepEqual(view.refusals, [])

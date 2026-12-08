@@ -177,7 +177,11 @@ export function offerPaths(dir: string, roleId: string): { offer: string; result
 }
 const offerFile = (dir: string, roleId: string): string => offerPaths(dir, roleId).offer
 
-/** Remove the answers and claims of `roleId`'s commands, except those of `keep`. */
+/**
+ * Remove the answers and claims of `roleId`'s commands, except those of `keep`. Best effort: files of
+ * older commands only describe commands that can no longer run, so one that cannot be removed now
+ * (a Windows lock) is left for a later cleanup and never fails the proposal that was just written.
+ */
 function removeCommandFiles(dir: string, roleId: string, keep?: string): void {
 	const { result, claim } = offerPaths(dir, roleId)
 	const kept = keep ? [path.basename(result(keep)), path.basename(claim(keep))] : []
@@ -189,7 +193,12 @@ function removeCommandFiles(dir: string, roleId: string, keep?: string): void {
 		return
 	}
 	for (const name of names) {
-		if ((name.startsWith(resultPrefix) || name.startsWith(claimPrefix)) && !kept.includes(name)) fs.rmSync(path.join(dir, name), { force: true })
+		if (!(name.startsWith(resultPrefix) || name.startsWith(claimPrefix)) || kept.includes(name)) continue
+		try {
+			fs.rmSync(path.join(dir, name), { force: true })
+		} catch {
+			// Left for the next cleanup (see above).
+		}
 	}
 }
 
@@ -364,7 +373,8 @@ export function describeDeploy(options: {
 	if (offer) {
 		const common = { name: offer.name, since: offer.createdAt, via: offer.via, ...(command ? { command } : {}) }
 		if (result?.offered === true) {
-			return { ...common, state: 'offered', message: `The card is waiting in ${offer.deliveredTo ?? "a bot's"} chat. Press Create bot there and keep the proposed name (a name this role does not recognize is not linked); the bot is linked here as soon as it exists.` }
+			// The command may have run in another bot's chat than the one it was handed to.
+			return { ...common, state: 'offered', message: "The card is waiting in the chat of the bot that ran the command. Press Create bot there and keep the proposed name (a name this role does not recognize is not linked); the bot is linked here as soon as it exists." }
 		}
 		if (result) return { ...common, state: 'refused', message: result.message || 'Orca did not show the card.' }
 		return {

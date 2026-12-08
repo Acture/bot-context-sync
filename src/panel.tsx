@@ -121,9 +121,29 @@ function outcomeTone(status: DeployResult['status']): 'success' | 'warning' | 'd
 	return status === 'error' ? 'danger' : status === 'manual' || status === 'pending' ? 'warning' : 'success'
 }
 
+/**
+ * The last answer to a Deploy, Resend or Cancel press, while it still says something about the current
+ * state: why a waiting proposal was not handed over, a repeated press, a withdrawal, or an error.
+ * Ongoing instructions come from the proposal itself (`deploy.message`).
+ */
+function currentOutcome(outcome: DeployResult | undefined, deploy: DeployInfo): DeployResult | undefined {
+	switch (outcome?.status) {
+		case 'error':
+			return outcome
+		case 'manual':
+			return deploy.state === 'pending' && deploy.via === 'manual' ? outcome : undefined
+		case 'pending':
+			return deploy.state === 'pending' || deploy.state === 'offered' ? outcome : undefined
+		case 'cancelled':
+			return deploy.state === 'available' ? outcome : undefined
+		default:
+			return undefined
+	}
+}
+
 /** Deploy for a role with no bot on this device: propose it, then follow the proposal until the bot exists. */
 function DeployControls({ roleId, deploy, disabled }: { roleId: string; deploy: DeployInfo; disabled: boolean }) {
-	const outcome = read(deployOutcomes)[roleId]
+	const outcome = currentOutcome(read(deployOutcomes)[roleId], deploy)
 	const waiting = deploy.state === 'pending' || deploy.state === 'offered' || deploy.state === 'refused'
 	return (
 		<Stack gap="xs">
@@ -137,7 +157,7 @@ function DeployControls({ roleId, deploy, disabled }: { roleId: string; deploy: 
 					<RelativeTime at={deploy.since} />
 				</Text>
 			) : null}
-			{outcome && outcome.status !== 'proposed' ? <Text size="xs" tone={outcomeTone(outcome.status)}>{outcome.message}</Text> : null}
+			{outcome ? <Text size="xs" tone={outcomeTone(outcome.status)}>{outcome.message}</Text> : null}
 			{deploy.state === 'available' || waiting ? (
 				<Row gap="xs" wrap>
 					{deploy.state === 'available' ? <Button icon="rocket" disabled={disabled} onPress={() => requestDeploy(roleId, false)}>Deploy to this device</Button> : null}

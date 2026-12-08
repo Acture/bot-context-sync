@@ -36,13 +36,13 @@ export function offerFiles(scriptDir, roleId) {
 	}
 }
 
-/** Claim this command once, atomically: false when it already ran (or runs). A folder that cannot be written claims nothing. */
-function claim(file, now) {
+/** Claim this command once, atomically: `claimed`, `taken` (it already ran or runs), or `failed` (cannot be recorded). */
+export function claim(file, now) {
 	try {
 		fs.writeFileSync(file, `${now()}\n`, { flag: 'wx' })
-		return true
+		return 'claimed'
 	} catch (err) {
-		return err && err.code === 'EEXIST' ? false : true
+		return err && err.code === 'EEXIST' ? 'taken' : 'failed'
 	}
 }
 
@@ -172,11 +172,20 @@ export async function propose({ scriptDir, argv, env = process.env, run = runOrc
 	const resultFile = files.result(token)
 	// Each command runs Orca at most once, whatever the outcome: a run that timed out may still have
 	// shown a card. Try again in the panel makes a new command.
-	if (!claim(files.claim(token), now)) {
+	const claimed = claim(files.claim(token), now)
+	if (claimed === 'taken') {
 		const earlier = readJson(resultFile)
 		return earlier && earlier.token === token && earlier.offered === true
 			? { exitCode: 0, message: `Already proposed the ${roleId} role bot; the card is in the chat where it was run. Nothing else to do.` }
 			: { exitCode: 1, message: `This command already ran; press Try again in Bot Sync for a new one if no card appeared. Nothing else to do.` }
+	}
+	if (claimed === 'failed') {
+		// Without a record of this run, a retry could ask Orca a second time.
+		return { exitCode: 1, message: `Could not record this command in ${files.dir}, so nothing was proposed. Run it from a bot chat whose shell can write there. Nothing else to do.` }
+	}
+	// The proposal may have been withdrawn or replaced between reading it and claiming this command.
+	if (!readOffer(files.offer, roleId, token)) {
+		return { exitCode: 0, message: `Nothing to do: the deploy of ${roleId} was withdrawn or replaced just now.` }
 	}
 	const finish = (answer, exitCode) => {
 		const saved = writeResult(resultFile, { version: 1, token, offered: answer.offered, message: answer.message, ...(answer.code ? { code: answer.code } : {}), at: now() })

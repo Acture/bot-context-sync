@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { assert, test } from 'orca/testing'
 import { parseRoles, type RoleDef } from './config.ts'
 import {
@@ -375,6 +376,73 @@ test('the exact handed-over command runs in cmd and PowerShell on Windows, and i
 			assert.equal(readOfferResult(dir, 'analyst', token)?.offered, true, shell)
 		}
 		assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, shells.length)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+// ---- propose-bot.mjs as a module: races the command line cannot stage --------------------------
+
+type ProposeModule = {
+	claim: (file: string, now: () => number) => 'claimed' | 'taken' | 'failed'
+	propose: (options: {
+		scriptDir: string
+		argv: string[]
+		env?: NodeJS.ProcessEnv
+		run?: (args: string[], env: NodeJS.ProcessEnv) => Promise<{ error: Error | null; stdout: string; stderr: string }>
+		now?: () => number
+	}) => Promise<{ exitCode: number; message: string }>
+}
+
+const proposeModule = async (): Promise<ProposeModule> => (await import(pathToFileURL(bundledProposeScriptPath()).href)) as unknown as ProposeModule
+
+test('a command that cannot be recorded, or whose proposal is withdrawn while it is claimed, never reaches Orca', async () => {
+	const { claim, propose } = await proposeModule()
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-deploy-claim-'))
+	try {
+		// A claim that cannot be written is a failure, not a pass (a retry could otherwise ask Orca twice).
+		assert.equal(claim(path.join(root, 'missing-folder', 'claim-x'), Date.now), 'failed')
+		const file = path.join(root, 'claim-ok')
+		assert.equal(claim(file, Date.now), 'claimed')
+		assert.equal(claim(file, Date.now), 'taken')
+
+		const scriptDir = path.join(root, 'scripts')
+		const dir = offersDir(scriptDir)
+		writeOffer(dir, offer({ createdAt: Date.now() }))
+		let asked = 0
+		const run = async (): Promise<{ error: null; stdout: string; stderr: string }> => {
+			asked += 1
+			return { error: null, stdout: JSON.stringify({ ok: true, result: { offered: true, message: 'Shown.' } }), stderr: '' }
+		}
+		// The worker withdraws the proposal just as the command claims its run (the claim reads the clock).
+		let withdrawn = false
+		const now = (): number => {
+			if (!withdrawn) {
+				withdrawn = true
+				removeOffer(dir, 'analyst')
+			}
+			return Date.now()
+		}
+		const res = await propose({ scriptDir, argv: ['analyst', TOKEN], env: { ORCA_AGENT_SESSION_ID: 'session-1' }, run, now })
+		assert.deepEqual(res, { exitCode: 0, message: 'Nothing to do: the deploy of analyst was withdrawn or replaced just now.' })
+		assert.equal(asked, 0)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('an older command file that cannot be removed never fails the new proposal', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-deploy-cleanup-'))
+	try {
+		const dir = offersDir(root)
+		const files = offerPaths(dir, 'analyst')
+		writeOffer(dir, offer())
+		// Something in the way of the old answer (here a folder) cannot be removed by the cleanup.
+		fs.mkdirSync(files.result(TOKEN))
+		const next = 'f'.repeat(32)
+		writeOffer(dir, offer({ token: next }))
+		assert.equal(readOffer(dir, 'analyst')?.token, next)
+		assert.ok(fs.lstatSync(files.result(TOKEN)).isDirectory())
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}

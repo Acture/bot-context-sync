@@ -289,6 +289,13 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 		const proposeScript = stableProposeScriptPath(orcaRoot)
 		const offerDir = offersDir(stableScriptDir(orcaRoot))
 		const newToken = deps.newToken ?? (() => randomUUID().replace(/-/g, ''))
+		/** When the earliest pending proposal expires (epoch ms), so the watcher refreshes then. */
+		let nextDeployDeadline = Number.POSITIVE_INFINITY
+		/**
+		 * Commands confirmed delivered to the secretary, by role. The proposal file records it too, but
+		 * if writing that note failed, this keeps the cooldown and the panel right (and the note is retried).
+		 */
+		const handedOver = new Map<string, { token: string; to?: string }>()
 
 		/**
 		 * Whether the plugin may touch git and the filesystem: only once a shared repository is set or
@@ -594,8 +601,21 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					orca.log(`deploy proposal for ${offer.roleId} dropped: ${why}`)
 					continue
 				}
+				const delivered = handedOver.get(offer.roleId)
+				if (offer.via === 'manual' && delivered?.token === offer.token) {
+					// The secretary has this command; retry the note that failed after the handoff.
+					const noted: Offer = { ...offer, via: 'secretary', ...(delivered.to ? { deliveredTo: delivered.to } : {}) }
+					try {
+						writeOffer(offerDir, noted)
+					} catch {
+						// Shown as handed over anyway; the next pass tries again.
+					}
+					pending.set(offer.roleId, noted)
+					continue
+				}
 				pending.set(offer.roleId, offer)
 			}
+			nextDeployDeadline = Math.min(Number.POSITIVE_INFINITY, ...[...pending.values()].map((o) => o.createdAt + OFFER_TTL_MS + 1))
 			const excluded = makeIsExcluded(cfg.excludeBots)
 			let botNames: string[] | null = null
 			for (const group of roles) {
@@ -744,7 +764,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			deployTimer = setInterval(() => {
 				if (disposed || localRefresh || declaring) return
 				const key = deployWatchState()
-				if (key === deployWatchKey) return
+				// Also refresh once the earliest proposal expires, even if nothing on disk changed.
+				if (key === deployWatchKey && now() < nextDeployDeadline) return
 				deployWatchKey = key
 				refreshLocalState(true)
 			}, deployWatchMs)
@@ -764,10 +785,15 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					if (disposed || declaring) {
 						return
 					}
+					const conflicts = conflictLister(currentConfig.repoDir)
+					await yieldToEventLoop()
+					if (disposed || declaring) {
+						return
+					}
+					// Publish the local pass without yielding first: an action that published in between
+					// (Cancel, Deploy) must not be overwritten by state read before it.
 					const cfg = currentConfig
 					const local = localPass(cfg, { writeManifest: true })
-					await yieldToEventLoop()
-					const conflicts = conflictLister(cfg.repoDir)
 					lastLocalRefreshAt = now()
 					publish({
 						...snapshot,
@@ -1118,6 +1144,8 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			deploying = true
 			try {
 				const cfg = await loadConfig()
+				// Unloaded while the settings were read: write nothing.
+				if (disposed) return { status: 'error', message: 'The plugin is stopping' }
 				const inactive = inactiveReason(cfg)
 				if (inactive) return { status: 'error', message: inactive }
 				if (gitRunning || declaring) return { status: 'error', message: 'Sync in progress; try again in a moment.' }
@@ -1151,13 +1179,16 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					const age = now() - existing.createdAt
 					const command = proposeCommand(proposeScript, role.id, existing.token)
 					const withCommand = command ? { command } : {}
+					const delivered = handedOver.get(role.id)
+					const handed = existing.via === 'secretary' || delivered?.token === existing.token
 					if (!input.resend) {
-						const where = existing.via === 'secretary' ? `Look for the card in ${existing.deliveredTo ?? 'the secretary'}'s chat.` : "Run the command from a bot's chat on this device."
+						const to = existing.deliveredTo ?? (delivered?.token === existing.token ? delivered.to : undefined)
+						const where = handed ? `Look for the card in ${to ?? 'the secretary'}'s chat.` : "Run the command from a bot's chat on this device."
 						return { status: 'pending', message: `${existing.name} was proposed ${ago(age)}; nothing was sent again. ${where}`, ...withCommand }
 					}
 					// Only a handoff that may still reach the owner's chat waits before going out again.
 					const answered = readOfferResult(offerDir, role.id, existing.token)
-					if (existing.via === 'secretary' && answered?.offered !== false && age < RESEND_AFTER_MS) {
+					if (handed && answered?.offered !== false && age < RESEND_AFTER_MS) {
 						return { status: 'pending', message: `${existing.name} was proposed ${ago(age)}. Wait ${Math.ceil((RESEND_AFTER_MS - age) / 1000)} s before sending it again, or look for the card in the chat.`, ...withCommand }
 					}
 				}
@@ -1179,11 +1210,16 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				// While the handoff was out, the plugin may have reloaded and the proposal been cancelled or replaced:
 				// touch it only while it is still this one.
 				const stillThis = (): boolean => !disposed && readOffer(offerDir, role.id)?.token === offer.token
+				if (!stillThis()) {
+					// Its command no longer matches any proposal, so do not hand it to the caller as live.
+					return { status: 'error', message: 'This proposal was withdrawn or replaced while it was being handed over, so its command does nothing now. Deploy again if it is still wanted.' }
+				}
 				if (handoff.status === 'exists') {
-					if (stillThis()) removeOffer(offerDir, role.id)
+					removeOffer(offerDir, role.id)
 					return { status: 'error', message: handoff.message }
 				}
-				if (handoff.status === 'delivered' && stillThis()) {
+				if (handoff.status === 'delivered') {
+					handedOver.set(role.id, { token: offer.token, ...(handoff.to ? { to: handoff.to } : {}) })
 					// The secretary already has the command; a failed note about it must not read as a failed deploy.
 					try {
 						writeOffer(offerDir, { ...offer, via: 'secretary', ...(handoff.to ? { deliveredTo: handoff.to } : {}) })

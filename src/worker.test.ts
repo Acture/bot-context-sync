@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { offersDir, readOffer, removeOffer } from './deploy.ts'
+import { offerPaths, offersDir, readOffer, removeOffer } from './deploy.ts'
 import type { SyncResult } from './git-sync.ts'
 import { writeHostManifest } from './hosts.ts'
 import { buildHostFileText } from './links.ts'
@@ -1092,7 +1092,10 @@ test('a handoff that returns after its proposal was withdrawn or replaced leaves
 		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary' } }) } }) })
 		await settleBackground()
 		const res = await worker.request('sync.deployRole', { roleId: 'analyst' })
-		assert.equal(res.status, 'proposed', res.message)
+		// Its command no longer belongs to a proposal: no live command, and no card to look for.
+		assert.equal(res.status, 'error')
+		assert.match(res.message, /withdrawn or replaced while it was being handed over/)
+		assert.equal(res.command, undefined)
 		assert.equal(readOffer(dir, 'analyst'), null, 'the withdrawn proposal stays withdrawn')
 		assert.equal((await worker.request('sync.status')).roles?.find((g) => g.role === 'analyst')?.deploy?.state, 'available')
 		await worker.deactivate()
@@ -1199,4 +1202,94 @@ test('failed stopped-snapshot replacement removes the previously fresh leader fi
 		assert.equal(fs.existsSync(file), false)
 		assert.match(worker.logs.join(' '), /snapshot is uncertain/)
 	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
+})
+
+test('a handed-over command keeps its cooldown and shows as handed over even when noting it fails at first', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const dir = offersDir(stableScriptDir(h.root))
+		// Something takes the temp file's name just as the secretary gets the command, so the note fails.
+		const blocker = `${offerPaths(dir, 'analyst').offer}.tmp-${process.pid}`
+		const worker = await mountWorker({
+			default: createWorkerActivator({
+				...baseDeps(h, async () => upToDate('abc1234', h.clock.now)),
+				orcaCli: async (args) => {
+					if (args[0] === 'bot') return { bots: [{ id: 'bot_sec', name: 'Mac secretary' }] }
+					fs.mkdirSync(blocker)
+					return { message: { id: 'msg_1' } }
+				}
+			}),
+			deactivate
+		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary' } }) } }) })
+		await settleBackground()
+		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).status, 'proposed')
+		assert.equal(readOffer(dir, 'analyst')?.via, 'manual', 'the note could not be written')
+		const deploy = (await worker.request('sync.status')).roles?.find((g) => g.role === 'analyst')?.deploy
+		assert.deepEqual([deploy?.state, deploy?.via, deploy?.message], ['pending', 'secretary', 'Handed to Mac secretary; it shows you the card in its chat.'])
+		assert.match((await worker.request('sync.deployRole', { roleId: 'analyst', resend: true })).message, /Wait \d+ s before sending it again/)
+		// The next pass writes the note once it can.
+		fs.rmdirSync(blocker)
+		h.clock.now += 10_000
+		await worker.request('sync.status')
+		await waitUntil(() => readOffer(dir, 'analyst')?.via === 'secretary', 'the delivery note')
+		assert.equal(readOffer(dir, 'analyst')?.deliveredTo, 'Mac secretary')
+		await worker.deactivate()
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
+})
+
+test('an open panel drops a proposal when it expires, even when nothing on disk changes', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const worker = await mountWorker({
+			default: createWorkerActivator({ ...baseDeps(h, async () => upToDate('abc1234', h.clock.now)), deployWatchMs: 10, orcaCli: async () => assert.fail('no route') }),
+			deactivate
+		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac' } }) })
+		await settleBackground()
+		assert.equal((await worker.request('sync.deployRole', { roleId: 'analyst' })).status, 'manual')
+		assert.equal(lastPosted(worker)?.roles?.find((g) => g.role === 'analyst')?.deploy?.state, 'pending')
+		h.clock.now += 25 * 60 * 60 * 1000
+		await waitUntil(() => lastPosted(worker)?.roles?.find((g) => g.role === 'analyst')?.deploy?.state === 'available', 'the expired proposal to go')
+		assert.equal(readOffer(offersDir(stableScriptDir(h.root)), 'analyst'), null)
+		await worker.deactivate()
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
+})
+
+test('a deploy whose worker unloads while settings load writes nothing', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const activate = createWorkerActivator({ ...baseDeps(h, async () => upToDate('abc1234', h.clock.now)), proposeScriptSource: null, orcaCli: async () => assert.fail('nothing is sent') })
+		let hold = false
+		let release!: () => void
+		const worker = await mountWorker({
+			default: (orca: OrcaWorkerApi) => {
+				activate({ ...orca, settings: { ...orca.settings, get: (() => {
+					if (!hold) return orca.settings.get()
+					hold = false
+					return new Promise((resolve) => { release = () => resolve(orca.settings.get()) })
+				}) as OrcaWorkerApi['settings']['get'] } })
+			},
+			deactivate
+		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac' } }) })
+		await settleBackground()
+		hold = true
+		const pending = worker.request('sync.deployRole', { roleId: 'analyst' })
+		await settleBackground()
+		await worker.deactivate()
+		release()
+		assert.deepEqual(await pending, { status: 'error', message: 'The plugin is stopping' })
+		assert.equal(fs.existsSync(offersDir(stableScriptDir(h.root))), false)
+		assert.equal(fs.existsSync(path.join(h.repoDir, 'bots', 'analyst')), false)
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
 })

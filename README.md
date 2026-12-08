@@ -133,7 +133,8 @@ Known limits:
 
 - Orca's plugin API cannot create a bot, and Orca lets only a bot propose one, from its own chat (`orca bot create --offer` answers "Run this from a bot's chat" anywhere else). Creating a bot always takes your Create bot press; the plugin never bypasses it.
 - One-click Deploy needs a local secretary route and a live sender terminal. The secretary needs `node` and `orca` in its shell.
-- Orca's offer does not choose the agent, so `defaultAgentByHost` stays advisory.
+- The bot that runs the command must be able to write to `~/.orca/scripts/bot-context-sync/offers/`, where each command records that it ran. If it cannot, it says so and proposes nothing.
+- Deploy does not choose the bot's agent. Newer Orca versions accept `--agent` on `orca bot create --offer`, but this plugin still supports versions without it, so `defaultAgentByHost` stays advisory: set the agent in Orca.
 - The plugin finds the new bot in `~/.orca/bots`, as it finds every bot.
 
 ## Settings
