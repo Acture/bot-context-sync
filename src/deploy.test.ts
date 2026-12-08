@@ -21,6 +21,7 @@ import {
 	removeOffer,
 	roleDirState,
 	sameProposal,
+	withdrawOffer,
 	writeOffer,
 	type Offer
 } from './deploy.ts'
@@ -443,6 +444,54 @@ test('an older command file that cannot be removed never fails the new proposal'
 		writeOffer(dir, offer({ token: next }))
 		assert.equal(readOffer(dir, 'analyst')?.token, next)
 		assert.ok(fs.lstatSync(files.result(TOKEN)).isDirectory())
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('cleaning up one role never touches another role whose ID begins with its key', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-deploy-keys-'))
+	try {
+		const dir = offersDir(root)
+		// `a` has the key `a-<hash>`; a role named `<that key>-x` shares the start of every file name.
+		const key = path.basename(offerPaths(dir, 'a').offer).replace(/^offer-/, '').replace(/\.json$/, '')
+		const other = `${key}-x`
+		writeOffer(dir, offer({ roleId: 'a' }))
+		writeOffer(dir, offer({ roleId: other }))
+		const otherClaim = offerPaths(dir, other).claim(TOKEN)
+		const otherResult = offerPaths(dir, other).result(TOKEN)
+		fs.writeFileSync(otherClaim, '1')
+		fs.writeFileSync(otherResult, JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.', at: 1 }))
+		fs.writeFileSync(offerPaths(dir, 'a').claim(TOKEN), '1')
+		removeOffer(dir, 'a')
+		assert.equal(readOffer(dir, 'a'), null)
+		assert.equal(fs.existsSync(offerPaths(dir, 'a').claim(TOKEN)), false)
+		assert.ok(fs.existsSync(otherClaim) && fs.existsSync(otherResult), 'the other role keeps its claim and answer')
+		assert.equal(readOffer(dir, other)?.roleId, other)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('withdrawing reports a command a bot already claimed and has not answered', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bcs-deploy-withdraw-'))
+	try {
+		const dir = offersDir(root)
+		const files = offerPaths(dir, 'analyst')
+		assert.deepEqual(withdrawOffer(dir, 'analyst'), { withdrawn: null, inFlight: false })
+		writeOffer(dir, offer())
+		assert.deepEqual(withdrawOffer(dir, 'analyst'), { withdrawn: offer(), inFlight: false })
+		writeOffer(dir, offer())
+		fs.writeFileSync(files.claim(TOKEN), '1')
+		assert.equal(withdrawOffer(dir, 'analyst').inFlight, true)
+		assert.equal(fs.existsSync(files.claim(TOKEN)), false)
+		// Answered already: the card was shown (or refused); nothing is in flight.
+		writeOffer(dir, offer())
+		fs.writeFileSync(files.claim(TOKEN), '1')
+		fs.writeFileSync(files.result(TOKEN), JSON.stringify({ version: 1, token: TOKEN, offered: true, message: 'Shown.', at: 1 }))
+		assert.equal(withdrawOffer(dir, 'analyst').inFlight, false)
+		assert.deepEqual(listOffers(dir), [])
+		assert.deepEqual(fs.readdirSync(dir), [])
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}

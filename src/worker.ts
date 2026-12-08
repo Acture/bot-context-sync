@@ -9,7 +9,6 @@ import { failoverStatePath, writeFailoverState } from './failover-state.ts'
 import { readFleetFile, resolveConfig, targetHosts } from './fleet.ts'
 import { runOrcaCli, sendCreationCards, sendDeployHandoff, type OrcaCli } from './cards.ts'
 import {
-	commandInFlight,
 	createRoleDir,
 	deployBlocker,
 	deployBody,
@@ -26,6 +25,7 @@ import {
 	RESEND_AFTER_MS,
 	roleDirState,
 	sameProposal,
+	withdrawOffer,
 	writeOffer,
 	type Offer
 } from './deploy.ts'
@@ -786,14 +786,11 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					if (disposed || declaring) {
 						return
 					}
-					const conflicts = conflictLister(currentConfig.repoDir)
-					await yieldToEventLoop()
-					if (disposed || declaring) {
-						return
-					}
-					// Publish the local pass without yielding first: an action that published in between
-					// (Cancel, Deploy) must not be overwritten by state read before it.
+					// Read and publish in one go, from one configuration: an action that published in between
+					// (Cancel, Deploy) must not be overwritten by state read before it, and conflicts must come
+					// from the same repository as the rest.
 					const cfg = currentConfig
+					const conflicts = conflictLister(cfg.repoDir)
 					const local = localPass(cfg, { writeManifest: true })
 					lastLocalRefreshAt = now()
 					publish({
@@ -1212,6 +1209,9 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				// touch it only while it is still this one.
 				const stillThis = (): boolean => !disposed && readOffer(offerDir, role.id)?.token === offer.token
 				if (!stillThis()) {
+					// A bot of the role may have appeared meanwhile (an earlier card accepted), which also settles the proposal.
+					const landed = disposed ? undefined : linkInspector({ orcaRoot, repoDir: cfg.repoDir, ...ownership }).mounts.find((m) => m.role === role.id)
+					if (landed) return { status: 'present', message: `${landed.botName} already runs this role here${landed.healthy ? '.' : '; press Repair Links to link it.'}` }
 					// Its command no longer matches any proposal, so do not hand it to the caller as live.
 					return { status: 'error', message: 'This proposal was withdrawn or replaced while it was being handed over, so its command does nothing now. Deploy again if it is still wanted.' }
 				}
@@ -1245,13 +1245,11 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 			if (pluginCheck || disposed || !input || typeof input.roleId !== 'string') return { status: 'error', message: 'Expected a role ID' }
 			if (deploying) return { status: 'error', message: 'A deploy is being sent; try again in a moment.' }
 			try {
-				const had = readOffer(offerDir, input.roleId)
 				// A bot that already claimed the command may be asking Orca right now; that card cannot be recalled.
-				const inFlight = had !== null && commandInFlight(offerDir, had.roleId, had.token)
-				removeOffer(offerDir, input.roleId)
+				const { withdrawn, inFlight } = withdrawOffer(offerDir, input.roleId)
 				return {
 					status: 'cancelled',
-					message: !had
+					message: !withdrawn
 						? 'Nothing was pending.'
 						: inFlight
 							? 'Withdrawn, but a bot was already running its command, so Orca may still show that card. Dismiss it there; nothing is created unless you press Create bot.'

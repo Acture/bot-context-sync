@@ -186,6 +186,10 @@ function removeCommandFiles(dir: string, roleId: string, keep?: string): void {
 	const { result, claim } = offerPaths(dir, roleId)
 	const kept = keep ? [path.basename(result(keep)), path.basename(claim(keep))] : []
 	const [resultPrefix, claimPrefix] = [path.basename(result('')), path.basename(claim(''))].map((name) => name.replace(/\.json$/, ''))
+	// Exactly `<prefix><token>` or `<prefix><token>.json`: another role's ID may begin with this role's key.
+	const ours = (name: string): boolean =>
+		(name.startsWith(claimPrefix) && TOKEN.test(name.slice(claimPrefix.length))) ||
+		(name.startsWith(resultPrefix) && name.endsWith('.json') && TOKEN.test(name.slice(resultPrefix.length, -'.json'.length)))
 	let names: string[]
 	try {
 		names = fs.readdirSync(dir)
@@ -193,7 +197,7 @@ function removeCommandFiles(dir: string, roleId: string, keep?: string): void {
 		return
 	}
 	for (const name of names) {
-		if (!(name.startsWith(resultPrefix) || name.startsWith(claimPrefix)) || kept.includes(name)) continue
+		if (!ours(name) || kept.includes(name)) continue
 		try {
 			fs.rmSync(path.join(dir, name), { force: true })
 		} catch {
@@ -322,6 +326,19 @@ export function commandInFlight(dir: string, roleId: string, token: string): boo
 	} catch {
 		return false
 	}
+}
+
+/**
+ * Withdraw `roleId`'s proposal (Cancel). The proposal file goes first, so a command that has not yet
+ * passed its check after claiming stops. Only then is the claim looked at: a claim made before the
+ * withdrawal means that command may be asking Orca, whose card cannot be stopped (`inFlight`).
+ */
+export function withdrawOffer(dir: string, roleId: string): { withdrawn: Offer | null; inFlight: boolean } {
+	const withdrawn = readOffer(dir, roleId)
+	fs.rmSync(offerFile(dir, roleId), { force: true })
+	const inFlight = withdrawn !== null && commandInFlight(dir, roleId, withdrawn.token)
+	removeCommandFiles(dir, roleId)
+	return { withdrawn, inFlight }
 }
 
 /** Names and modification times of a folder's entries (of `inner` in each, when given): changes when they do. */

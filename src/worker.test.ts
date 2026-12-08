@@ -1301,3 +1301,35 @@ test('a deploy whose worker unloads while settings load writes nothing', async (
 		fs.rmSync(h.root, { recursive: true, force: true })
 	}
 })
+
+test('a bot of the role that lands while the handoff is out is reported as present, not withdrawn', async () => {
+	const h = makeHarness()
+	try {
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ roles: { analyst: { ...ANALYST, desiredOn: ['mac'] } } }))
+		const dir = offersDir(stableScriptDir(h.root))
+		const worker = await mountWorker({
+			default: createWorkerActivator({
+				...baseDeps(h, async () => upToDate('abc1234', h.clock.now)),
+				orcaCli: async (args) => {
+					if (args[0] === 'bot') return { bots: [{ id: 'bot_sec', name: 'Mac secretary' }] }
+					// An earlier card was accepted meanwhile: the bot exists, and a local pass settled the proposal.
+					const botDir = path.join(h.root, 'bots', 'analyst-mac')
+					fs.mkdirSync(botDir, { recursive: true })
+					fs.writeFileSync(path.join(botDir, 'bot.json'), JSON.stringify({ id: 'landed', name: 'Analyst@mac' }))
+					removeOffer(dir, 'analyst')
+					return { message: { id: 'msg_1' } }
+				}
+			}),
+			deactivate
+		}, { host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary' } }) } }) })
+		await settleBackground()
+		const res = await worker.request('sync.deployRole', { roleId: 'analyst' })
+		assert.equal(res.status, 'present', res.message)
+		assert.match(res.message, /^Analyst@mac already runs this role here/)
+		assert.equal(res.command, undefined)
+		await worker.deactivate()
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
+})
