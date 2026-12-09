@@ -374,6 +374,11 @@ function listBotDirs(orcaRoot: string, roles: readonly RoleDef[] = []): BotDirIn
 	return result.sort((a, b) => a.folder.localeCompare(b.folder))
 }
 
+/** Every bot in this Orca's `bots` folder that has a name, whatever its role or device. */
+export function listBots(orcaRoot: string): { folder: string; id: string | null; botName: string }[] {
+	return listBotDirs(orcaRoot).flatMap((b) => (b.botName === null ? [] : [{ folder: b.folder, id: b.id, botName: b.botName }]))
+}
+
 type Placement = { kind: 'local' } | { kind: 'other-device'; device: HostTag; by: Ownership['by'] } | { kind: 'excluded' }
 
 /** Where a bot that exists (has a name) belongs from this device's point of view. */

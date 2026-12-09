@@ -7,12 +7,27 @@ export function bundledMcpServerPath(): string {
 	return path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp-server.mjs')
 }
 
+/** The script a bot runs to propose a deployed role bot (see deploy.ts), next to this module. */
+export function bundledProposeScriptPath(): string {
+	return path.join(path.dirname(fileURLToPath(import.meta.url)), 'propose-bot.mjs')
+}
+
 /**
- * Stable copy that bots are given with `orca bot tools add "node <path>"`. The installed plugin folder
- * is named by content hash and changes with every version, so bots cannot point at it directly.
+ * Folder of the stable copies bots run. The installed plugin folder is named by content hash and
+ * changes with every version, so bots cannot point at it directly.
  */
+export function stableScriptDir(orcaRoot: string): string {
+	return path.join(orcaRoot, 'scripts', 'bot-context-sync')
+}
+
+/** Stable copy that bots are given with `orca bot tools add "node <path>"`. */
 export function stableMcpServerPath(orcaRoot: string): string {
-	return path.join(orcaRoot, 'scripts', 'bot-context-sync', 'mcp-server.mjs')
+	return path.join(stableScriptDir(orcaRoot), 'mcp-server.mjs')
+}
+
+/** Stable copy of propose-bot.mjs; pending proposals sit in `offers/` beside it. */
+export function stableProposeScriptPath(orcaRoot: string): string {
+	return path.join(stableScriptDir(orcaRoot), 'propose-bot.mjs')
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {

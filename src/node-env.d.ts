@@ -26,6 +26,7 @@ interface ImportMeta {
 
 declare module 'node:url' {
 	export function fileURLToPath(url: string): string
+	export function pathToFileURL(path: string): { href: string }
 }
 
 declare module 'node:os' {
@@ -79,6 +80,7 @@ declare module 'node:fs' {
 	export function lstatSync(p: string): Stats
 	export function statSync(p: string): Stats
 	export function readlinkSync(p: string): string
+	export function realpathSync(p: string): string
 	export function symlinkSync(target: string, p: string, type?: symlink.Type): void
 	export function unlinkSync(p: string): void
 	export function linkSync(oldPath: string, newPath: string): void
@@ -103,6 +105,8 @@ declare module 'node:child_process' {
 		timeout?: number
 		maxBuffer?: number
 		windowsHide?: boolean
+		/** Run through the platform shell (tests check how a shell reads a command line). */
+		shell?: boolean | string
 	}
 	export type ChildProcess = {
 		readonly stdin: { end(data?: string): void } | null
@@ -121,6 +125,7 @@ declare module 'node:crypto' {
 		digest(encoding: 'hex'): string
 	}
 	export function createHash(algorithm: 'sha256'): Hash
+	export function randomUUID(): string
 }
 
 declare module 'node:util' {

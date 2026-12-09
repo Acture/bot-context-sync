@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { offerCommand, sendCreationCards } from './cards.ts'
+import { offerCommand, sendCreationCards, sendDeployHandoff } from './cards.ts'
 import { parseConfig } from './config.ts'
 
 const routes = {
@@ -59,4 +59,50 @@ test('local fallback needs no routes; excluded and already present local targets
 	assert.equal((await sendCreationCards(options))[0].status, 'present')
 	assert.equal((await sendCreationCards({ ...options, localPresent: false, excluded: () => true }))[0].status, 'excluded')
 	assert.match((await sendCreationCards({ ...options, localPresent: false, cfg: { ...cfg, creationSender: '' } }))[0].message, /dedicated_sender_required/)
+})
+
+test('deploy handoff: no route or sender asks nothing; a taken name is reported; delivery uses a new chat and a fixed argv', async () => {
+	const body = 'fixed deploy body'
+	const local = parseConfig({ hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary' } }) })
+	const noCli = async (): Promise<unknown> => assert.fail('no CLI expected')
+	const unrouted = await sendDeployHandoff({ cfg: { ...local, creationRoutes: '' }, name: 'Analyst@mac', body, cli: noCli, active: () => true })
+	assert.equal(unrouted.status, 'unrouted')
+	assert.match(unrouted.message, /Creation Card Routes/)
+	assert.equal((await sendDeployHandoff({ cfg: { ...local, creationSender: '' }, name: 'Analyst@mac', body, cli: noCli, active: () => true })).status, 'unrouted')
+	// A paired server's route is not this device's.
+	const paired = parseConfig({ hostTag: 'mac', creationSender: 'term_owner', creationRoutes: JSON.stringify({ mac: { secretary: 'Mac secretary', server: 'Other' } }) })
+	assert.match((await sendDeployHandoff({ cfg: paired, name: 'Analyst@mac', body, cli: noCli, active: () => true })).message, /local_route_must_not_set_server/)
+
+	const calls: string[][] = []
+	const cli = (bots: unknown[]) => async (args: string[]): Promise<unknown> => {
+		calls.push(args)
+		return args[0] === 'bot' ? { bots } : { message: { id: 'msg_1' } }
+	}
+	const secretary = { id: 'bot_mac', name: 'Mac secretary' }
+	const exists = await sendDeployHandoff({ cfg: local, name: 'Analyst@mac', body, cli: cli([secretary, { id: 'b2', name: 'analyst@MAC' }]), active: () => true })
+	assert.equal(exists.status, 'exists')
+	assert.equal(calls.filter((a) => a[0] === 'orchestration').length, 0)
+	// The same name on a paired server is another Orca's bot.
+	const delivered = await sendDeployHandoff({ cfg: local, name: 'Analyst@mac', body, cli: cli([secretary, { id: 'b3', name: 'Analyst@mac', server: { on: 'Win AC' } }]), active: () => true })
+	assert.deepEqual([delivered.status, delivered.to], ['delivered', 'Mac secretary'])
+	const send = calls.find((a) => a[0] === 'orchestration')!
+	assert.deepEqual(send, ['orchestration', 'send', '--from', 'term_owner', '--to', 'bot:bot_mac', '--chat', 'new', '--type', 'handoff', '--subject', 'Bot Context Sync: deploy a role bot', '--body', body, '--full'])
+	assert.equal((await sendDeployHandoff({ cfg: local, name: 'Analyst@mac', body, cli: cli([{ ...secretary, paused: true }]), active: () => true })).status, 'error')
+	const cancelled = await sendDeployHandoff({ cfg: local, name: 'Analyst@mac', body, cli: noCli, active: () => false })
+	assert.match(cancelled.message, /dispatch_cancelled/)
+	const broken = await sendDeployHandoff({ cfg: local, name: 'Analyst@mac', body, cli: async () => ({ unexpected: true }), active: () => true })
+	assert.deepEqual([broken.status, /invalid_bot_roster/.test(broken.message)], ['error', true])
+})
+
+test('handoffs to missing targets can leave this device to Deploy', async () => {
+	const calls: string[][] = []
+	const result = await sendCreationCards({
+		cfg, role, hosts, localOnly: false, skipLocal: true, localPresent: false, excluded: () => false, active: () => true,
+		cli: async (args) => {
+			calls.push(args)
+			return args[0] === 'bot' ? roster : { message: { id: 'msg_1' } }
+		}
+	})
+	assert.ok(!result.some((r) => r.host === 'mac'))
+	assert.ok(!calls.some((a) => a.includes('bot:bot_mac')))
 })
