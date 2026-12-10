@@ -295,7 +295,17 @@ export function createFailoverController(deps: FailoverDeps) {
 		try {
 			const bots = localBotIds(await attempt('bots:list', () => deps.cli(['bot', 'list'])))
 			if (!active()) return false
-			const selection = await attempt(`list:${prefix}:${enabled}`, async () => selectSlackMessages(await deps.cli(['automations', 'list']), prefixes, bots))
+			const loaded = await attempt(`list:${prefix}:${enabled}`, async () => {
+				const roster = await deps.cli(['automations', 'list'])
+				return { roster, selection: selectSlackMessages(roster, prefixes, bots) }
+			})
+			if (!active() || !allowed()) return false
+			// Scope and ownership are checked against this roster before any remember, forget, or edit.
+			for (const entry of ledger.entries) {
+				if (!active() || !allowed()) return false
+				if (!slackRecoveryTarget(loaded.roster, bots, entry)) throw new RecoveryPause()
+			}
+			const selection = loaded.selection
 			summary.rejected = selection.rejected
 			for (const row of selection.rows) {
 				if (!active() || !allowed()) return false
@@ -316,7 +326,11 @@ export function createFailoverController(deps: FailoverDeps) {
 				summary.managed++; if (enabled) summary.enabled++
 			}
 			return active()
-		} catch { recovery = true; return false }
+		} catch (error) {
+			if (error instanceof RecoveryPause) failed(RECOVERY_PAUSE)
+			recovery = true
+			return false
+		}
 	}
 	const run = async (): Promise<void> => {
 		if (!config || !state || disposed || invalidated) return
@@ -404,8 +418,10 @@ export function createFailoverController(deps: FailoverDeps) {
 		if (!active()) return
 		next.automationStatus = ok ? 'applied' : 'error'
 		if (!ok) {
-			next.errors.push('Controlled automation update failed; check local CLI (bounded retry)')
-			if (isLeader(next.role)) { recovery = true; await cleanup() }
+			const paused = next.errors.includes(RECOVERY_PAUSE)
+			if (!paused) next.errors.push('Controlled automation update failed; check local CLI (bounded retry)')
+			// A pause already retained the ledger. Cleanup stays for the next tick so this one does not write.
+			if (!paused && isLeader(next.role)) { recovery = true; await cleanup() }
 			if (next.slack) next.slack = { ...next.slack, managed: 0, enabled: 0 }
 		}
 		if (!active()) return

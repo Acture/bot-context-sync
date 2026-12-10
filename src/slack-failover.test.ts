@@ -294,3 +294,69 @@ test('a pure Slack obligation still settles, and an unreadable bot roster edits 
 	assert.equal(JSON.stringify(malformed), before)
 	assert.equal(closed.state()!.automationStatus, 'error')
 })
+
+test('after a successful tick, an unsafe ledger pauses the next reconcile without configure', async () => {
+	const localBots = { bots: [{ id: 'bot-a' }, { id: 'bot-b' }] }
+	const fresh = () => task('new', { bot: { botId: 'bot-a' }, enabled: false })
+	const cases: { name: string; change: (rows: Record<string, unknown>[]) => Record<string, unknown>[] }[] = [
+		{ name: 'gone', change: (rows) => rows.filter((row) => row.id !== 'old') },
+		{ name: 'schedule', change: (rows) => rows.map((row) => {
+			if (row.id !== 'old') return row
+			const next = { ...row, rrule: 'FREQ=DAILY', dtstart: 1_700_000_000_000 }
+			delete next.on
+			return next
+		}) },
+		{ name: 'unknown bot', change: (rows) => rows.map((row) => row.id === 'old' ? { ...row, bot: { botId: 'bot-unknown' } } : row) },
+		{ name: 'other local bot', change: (rows) => rows.map((row) => row.id === 'old' ? { ...row, bot: { botId: 'bot-b' }, enabled: false } : row) }
+	]
+	for (const item of cases) {
+		let now = T0
+		let rows: Record<string, unknown>[] = [task('old', { bot: { botId: 'bot-a' } })]
+		const edits: string[] = []
+		let saves = 0
+		let ledger: AutomationLedger = { version: 1, entries: [] }
+		const controller = createFailoverController({
+			cli: async (args) => {
+				if (args[0] === 'bot') return localBots
+				if (args[1] === 'list') return roster(rows)
+				edits.push(`${args[2]} ${args[3]}`)
+				rows = rows.map((row) => row.id === args[2] ? { ...row, enabled: args[3] === '--enabled' } : row)
+				return {}
+			},
+			probe: async () => false, readHeartbeats: async () => ({}), publishHeartbeat: async () => {},
+			now: () => now, onState: () => {}, loadLedger: async () => null,
+			saveLedger: async (next) => { saves++; ledger = JSON.parse(JSON.stringify(next)) as AutomationLedger }
+		})
+		controller.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop' }))
+		let savesAfterTakeover = 0
+		let editsAfterTakeover = 0
+		let kept: AutomationLedger = { version: 1, entries: [] }
+		try {
+			await controller.tick()
+			assert.equal(controller.state()!.activeLeader, 'laptop', item.name)
+			assert.equal(controller.state()!.automationStatus, 'applied', item.name)
+			assert.deepEqual(controller.state()!.errors, [], item.name)
+			assert.equal(rows[0].enabled, true, item.name)
+			assert.equal(ledger.entries[0]?.botId, 'bot-a', item.name)
+			assert.equal(ledger.entries[0]?.phase, 'enabled', item.name)
+			savesAfterTakeover = saves
+			editsAfterTakeover = edits.length
+			kept = JSON.parse(JSON.stringify(ledger)) as AutomationLedger
+			now += INTERVAL
+			rows = [...item.change(rows), fresh()]
+			await controller.tick()
+			assert.deepEqual(edits.slice(editsAfterTakeover), [], item.name)
+			assert.equal(saves, savesAfterTakeover, item.name)
+			assert.deepEqual(ledger, kept, item.name)
+			assert.equal(ledger.entries.find((entry) => entry.id === 'old')?.botId, 'bot-a', item.name)
+			assert.equal(rows.find((row) => row.id === 'new')!.enabled, false, item.name)
+			assert.equal(controller.state()!.activeLeader, null, item.name)
+			assert.equal(controller.state()!.automationStatus, 'error', item.name)
+			assert.match(controller.state()!.errors.join('\n'), /Slack recovery paused/, item.name)
+		} finally { await controller.dispose() }
+		assert.deepEqual(edits.slice(editsAfterTakeover), [], item.name)
+		assert.equal(saves, savesAfterTakeover, item.name)
+		assert.deepEqual(ledger, kept, item.name)
+		assert.equal(rows.find((row) => row.id === 'new')!.enabled, false, item.name)
+	}
+})
