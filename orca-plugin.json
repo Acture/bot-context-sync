@@ -83,7 +83,7 @@
 			{
 				"key": "failoverAutomationPrefix",
 				"title": "Controlled Slack Automation Prefix",
-				"description": "Only local bot automations with this prefix and exclusively Slack message events (no schedule) are managed. Empty is refused.",
+				"description": "Only local bot automations with this prefix and exclusively Slack message events (no schedule) are managed. The bot must be on the local roster. One prefix, or a comma-separated list. Empty is refused.",
 				"type": "string",
 				"default": "Slack｜"
 			},

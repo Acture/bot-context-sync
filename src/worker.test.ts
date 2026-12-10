@@ -109,7 +109,7 @@ test('failover worker serializes heartbeats with ordinary sync and never publish
 				active++; maxActive = Math.max(maxActive, active); calls.push(opts)
 				await Promise.resolve(); active--
 				return { ...upToDate('abc', h.clock.now), ...(opts.heartbeat ? { heartbeats: {} } : {}) }
-			}), orcaCli: async (args) => { cli.push(args); return { automations: [], items: [] } }, probePeer: async () => { throw new Error('No direct probe expected') }, mcpServerSource: null }), deactivate },
+			}), orcaCli: async (args) => { cli.push(args); return args[0] === 'bot' ? { bots: [] } : { automations: [], items: [] } }, probePeer: async () => { throw new Error('No direct probe expected') }, mcpServerSource: null }), deactivate },
 			{ host: mockHost({ settings: { ...SETTINGS, repoDir: h.repoDir, priorityOrder: 'desktop,ant', ...settings } }) })
 			await settleBackground()
 			await worker.request('sync.now'); await h.waitForSettled(1)
@@ -131,7 +131,7 @@ test('failover timer has one owner, respects unload and stays inert under plugin
 		let stops = 0
 		let writes = 0
 		const deps: WorkerDeps = { ...baseDeps(h, async (opts) => ({ ...upToDate('abc', h.clock.now), ...(opts.heartbeat ? { heartbeats: {} } : {}) })), disableTimers: false, mcpServerSource: null,
-			orcaCli: async () => ({ automations: [], items: [] }), writeFailoverState: () => { writes++ },
+			orcaCli: async (args) => args[0] === 'bot' ? { bots: [] } : { automations: [], items: [] }, writeFailoverState: () => { writes++ },
 			setFailoverInterval: (fn, ms) => { assert.equal(ms, 30_000); callback = fn; starts++; return () => { stops++ } } }
 		const settings = { ...SETTINGS, repoDir: h.repoDir, hostTag: 'desktop', priorityOrder: 'desktop', failoverEnabled: true }
 		let api: OrcaWorkerApi | undefined
@@ -853,6 +853,7 @@ test('worker stores recovery outside Git, retries default-off cleanup, and persi
 			disableTimers: false, mcpServerSource: null,
 			setFailoverInterval: (fn) => { callback = fn; return () => { stopped++ } },
 			orcaCli: async (args) => {
+				if (args[0] === 'bot') return { bots: [{ id: 'bot-1' }] }
 				if (args[1] === 'list') return { automations: [{ id: 'auto-1', name: 'Slack｜Inbox', enabled, rrule: null, dtstart: null, once: null,
 					executionTargetType: 'local', executionTargetId: 'local', schedulerOwner: 'local_host_service',
 					bot: { botId: 'bot-1', runsIn: 'new', resultsTo: 'inbox' }, on: [{ source: 'slack', event: 'message' }] }],
@@ -887,7 +888,7 @@ test('failed stopped-snapshot replacement removes the previously fresh leader fi
 		let refuseStopped = false
 		const file = path.join(h.root, 'scripts', 'bot-context-sync', 'failover-state.json')
 		const worker = await mountWorker({ default: createWorkerActivator({ ...baseDeps(h, async () => ({ ...upToDate('abc', h.clock.now), heartbeats: {} })),
-			mcpServerSource: null, orcaCli: async () => ({ automations: [], items: [] }),
+			mcpServerSource: null, orcaCli: async (args) => args[0] === 'bot' ? { bots: [] } : { automations: [], items: [] },
 			writeFailoverState: (target, state) => {
 				if (refuseStopped) throw new Error('replacement denied')
 				fs.mkdirSync(path.dirname(target), { recursive: true })

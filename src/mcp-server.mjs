@@ -126,11 +126,25 @@ function getActiveLeader() {
 			raw.role !== raw.desiredRole && !(raw.role === 'partition-standby' && ['leader', 'failover-leader'].includes(raw.desiredRole)) ||
 			!['unmanaged', 'pending', 'applied', 'error'].includes(raw.automationStatus) ||
 			raw.activeLeader !== (leading && raw.automationStatus === 'applied' ? hostTag : null)) return fallback
+		const slack = raw.slack === undefined ? undefined : publicSlackSummary(raw.slack)
+		if (raw.slack !== undefined && !slack) return fallback
 		const confirmed = raw.automationStatus === 'applied'
 		return { hostTag, priorityOrder, role: confirmed ? raw.role : 'disabled', desiredRole: raw.desiredRole, activeLeader: confirmed ? raw.activeLeader : null,
 			onlineCandidates: online, stale: false, status: confirmed ? 'observed' : 'uncertain', checkedAt: raw.checkedAt,
-			automationStatus: raw.automationStatus, errors: Array.isArray(raw.errors) && raw.errors.length ? ['worker_reported_errors: check Bot Sync panel'] : [] }
+			automationStatus: raw.automationStatus, ...(slack ? { slack } : {}),
+			errors: Array.isArray(raw.errors) && raw.errors.length ? ['worker_reported_errors: check Bot Sync panel'] : [] }
 	} catch { return fallback }
+}
+
+/** Counts and fixed reason codes only. Task ids, names and unknown keys are dropped. */
+function publicSlackSummary(value) {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+	const count = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000
+	if (!count(value.managed) || !count(value.enabled) || value.enabled > value.managed || !value.rejected || typeof value.rejected !== 'object' || Array.isArray(value.rejected)) return null
+	const reasons = ['once', 'invalid-record', 'nonlocal-target', 'unverified-local-bot', 'prefix', 'unknown-trigger', 'mixed-schedule-events', 'not-slack-message']
+	const entries = Object.entries(value.rejected)
+	if (entries.some(([key, countValue]) => !reasons.includes(key) || !count(countValue))) return null
+	return { managed: value.managed, enabled: value.enabled, rejected: Object.fromEntries(entries) }
 }
 
 /**

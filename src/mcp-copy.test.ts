@@ -117,6 +117,16 @@ test('get_active_leader validates the current launch context and projects only t
 		assert.equal(failed.status, 'uncertain')
 		assert.equal(failed.desiredRole, 'failover-leader')
 		assert.equal(failed.activeLeader, null)
+		const summary = { managed: 1, enabled: 1, rejected: { once: 1, 'not-slack-message': 2 } }
+		write({ ...leader, slack: { ...summary, privateName: 'private' } })
+		const projected = await call()
+		assert.equal(projected.activeLeader, 'desktop')
+		assert.deepEqual(projected.slack, summary)
+		assert.equal(JSON.stringify(projected).includes('private'), false)
+		for (const invalid of [{ ...summary, rejected: { 'private-name': 1 } }, { ...summary, enabled: 2 }, { managed: -1, enabled: 0, rejected: {} }]) {
+			write({ ...leader, slack: invalid })
+			assert.equal((await call()).status, 'uncertain')
+		}
 		assert.deepEqual(fs.readdirSync(root).sort(), ['.host', 'state.json'])
 	} finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
