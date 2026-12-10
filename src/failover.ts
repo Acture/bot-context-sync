@@ -354,10 +354,12 @@ export function createFailoverController(deps: FailoverDeps) {
 			recovery = false
 		}
 		if (!cfg.failoverEnabled) { state.automationStatus = 'unmanaged'; state.errors = []; emit(); return }
+		// Non-leaders debounce. A failover-leader does not, so confirmed recovery can retreat without another probe interval.
 		if (!isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
 		const next: FailoverState = { ...state, activeLeader: null, checkedAt: deps.now(), errors: [...cfg.failoverErrors], peers: [], onlineCandidates: [], slack: emptySlackSummary() }
 		const position = cfg.priorityOrder.indexOf(cfg.hostTag)
 		const higher = cfg.priorityOrder.slice(0, Math.max(0, position)).filter((h) => h !== 'ant')
+		let holdAutomations = false
 		if (position < 0) next.errors.push('This host is not in priorityOrder')
 		if (!cfg.repoUrl) next.errors.push('Configure a shared repository before enabling failover')
 		if (state.checkedAt !== null && deps.now() < state.checkedAt) next.errors.push('Local clock moved backwards; promotion suppressed')
@@ -380,6 +382,21 @@ export function createFailoverController(deps: FailoverDeps) {
 			if (next.peers.some((p) => p.direct === 'reachable')) {
 				next.role = 'standby'
 				next.consecutiveFailures = 0
+				// A holding leader yields its automations only after the higher peer's enable is confirmed
+				// by a fresh heartbeat. An expired heartbeat means that confirmation has not happened, so
+				// this tick keeps the tasks enabled instead of waiting out another probe interval.
+				if (isLeader(state.role)) {
+					try {
+						const values = await deps.readHeartbeats(higher, active)
+						if (!active()) return
+						for (const peer of next.peers) peer.heartbeat = heartbeatStatus(values[peer.hostTag], peer.hostTag, deps.now(), cfg.publicHeartbeatTtlSeconds)
+						holdAutomations = !next.peers.some((p) => p.heartbeat === 'fresh') && next.peers.some((p) => p.direct === 'reachable' && p.heartbeat === 'expired')
+					} catch {
+						if (!active()) return
+						holdAutomations = true
+						next.errors.push('Fresh Git heartbeat check failed; automation retreat suppressed')
+					}
+				}
 			} else {
 				next.consecutiveFailures = Math.min(cfg.failoverThreshold, state.consecutiveFailures + 1)
 				next.role = 'standby'
@@ -402,9 +419,9 @@ export function createFailoverController(deps: FailoverDeps) {
 		next.automationStatus = 'pending'
 		state = next
 		emit()
-		// The transaction rechecks higher heartbeats against its fetched tree before publishing.
-		// No enable may be issued until this publication has been acknowledged.
-		if (isLeader(next.role)) {
+		// Promotion rechecks higher heartbeats and publishes before any enable.
+		// The highest-priority host enables first and publishes only after that edit is confirmed.
+		if (higher.length > 0 && isLeader(next.role)) {
 			try { const warnings = await deps.publishHeartbeat(active); if (warnings && active()) next.errors.push(...warnings) }
 			catch {
 				if (!active()) return
@@ -413,8 +430,17 @@ export function createFailoverController(deps: FailoverDeps) {
 			}
 		}
 		if (!active()) return
+		const enableAutomations = holdAutomations || isLeader(next.role)
 		const ok = !cfg.failoverErrors.some((e) => e.startsWith('failoverAutomationPrefix')) &&
-			await reconcile(cfg.failoverAutomationPrefix, isLeader(next.role), active)
+			await reconcile(cfg.failoverAutomationPrefix, enableAutomations, active)
+		if (!active()) return
+		if (ok && higher.length === 0 && isLeader(next.role)) {
+			try { const warnings = await deps.publishHeartbeat(active); if (warnings && active()) next.errors.push(...warnings) }
+			catch {
+				if (!active()) return
+				next.errors.push('Public heartbeat publication failed after enable; standby retreat waits for a fresh heartbeat')
+			}
+		}
 		if (!active()) return
 		next.automationStatus = ok ? 'applied' : 'error'
 		if (!ok) {
