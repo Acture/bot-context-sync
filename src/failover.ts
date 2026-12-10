@@ -182,6 +182,12 @@ export function createFailoverController(deps: FailoverDeps) {
 	let invalidated = false
 	let loaded = false
 	let recovery = true
+	// This host enabled the Slack tasks and is the one currently serving them.
+	let serving = false
+	// Survives later ticks after the desired role is already standby. Cleared only once a fresh heartbeat confirms the higher host's enable.
+	let awaitingEnableConfirmation = false
+	// Highest-priority host accepts messages only after the post-enable heartbeat publication succeeds.
+	let enableConfirmed = false
 	let ledger: AutomationLedger = { version: 1, entries: [] }
 	const retries = new Map<string, { attempts: number; after: number }>()
 	const emit = (): void => { if (state) deps.onState(JSON.parse(JSON.stringify(state)) as FailoverState) }
@@ -281,6 +287,9 @@ export function createFailoverController(deps: FailoverDeps) {
 		if (disposed) return
 		invalidated = false
 		if (JSON.stringify(cfg) === JSON.stringify(config)) return
+		serving = false
+		awaitingEnableConfirmation = false
+		enableConfirmed = false
 		config = cfg
 		generation++
 		recovery = true
@@ -354,8 +363,8 @@ export function createFailoverController(deps: FailoverDeps) {
 			recovery = false
 		}
 		if (!cfg.failoverEnabled) { state.automationStatus = 'unmanaged'; state.errors = []; emit(); return }
-		// Non-leaders debounce. A failover-leader does not, so confirmed recovery can retreat without another probe interval.
-		if (!isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
+		// Non-leaders debounce. A host that still holds the tasks keeps evaluating, so a missing confirmation cannot expire into a disable.
+		if (!awaitingEnableConfirmation && !isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
 		const next: FailoverState = { ...state, activeLeader: null, checkedAt: deps.now(), errors: [...cfg.failoverErrors], peers: [], onlineCandidates: [], slack: emptySlackSummary() }
 		const position = cfg.priorityOrder.indexOf(cfg.hostTag)
 		const higher = cfg.priorityOrder.slice(0, Math.max(0, position)).filter((h) => h !== 'ant')
@@ -382,18 +391,19 @@ export function createFailoverController(deps: FailoverDeps) {
 			if (next.peers.some((p) => p.direct === 'reachable')) {
 				next.role = 'standby'
 				next.consecutiveFailures = 0
-				// A holding leader yields its automations only after the higher peer's enable is confirmed
-				// by a fresh heartbeat. An expired heartbeat means that confirmation has not happened, so
-				// this tick keeps the tasks enabled instead of waiting out another probe interval.
-				if (isLeader(state.role)) {
+				// Desired role becomes standby on the first yield. The hold has to outlive that role, and a missing heartbeat is not a confirmation.
+				if (isLeader(state.role) || awaitingEnableConfirmation || serving) {
 					try {
 						const values = await deps.readHeartbeats(higher, active)
 						if (!active()) return
 						for (const peer of next.peers) peer.heartbeat = heartbeatStatus(values[peer.hostTag], peer.hostTag, deps.now(), cfg.publicHeartbeatTtlSeconds)
-						holdAutomations = !next.peers.some((p) => p.heartbeat === 'fresh') && next.peers.some((p) => p.direct === 'reachable' && p.heartbeat === 'expired')
+						const confirmed = next.peers.some((p) => p.direct === 'reachable' && p.heartbeat === 'fresh')
+						holdAutomations = !confirmed
+						if (!confirmed) awaitingEnableConfirmation = true
 					} catch {
 						if (!active()) return
 						holdAutomations = true
+						awaitingEnableConfirmation = true
 						next.errors.push('Fresh Git heartbeat check failed; automation retreat suppressed')
 					}
 				}
@@ -434,11 +444,21 @@ export function createFailoverController(deps: FailoverDeps) {
 		const ok = !cfg.failoverErrors.some((e) => e.startsWith('failoverAutomationPrefix')) &&
 			await reconcile(cfg.failoverAutomationPrefix, enableAutomations, active)
 		if (!active()) return
-		if (ok && higher.length === 0 && isLeader(next.role)) {
-			try { const warnings = await deps.publishHeartbeat(active); if (warnings && active()) next.errors.push(...warnings) }
-			catch {
-				if (!active()) return
-				next.errors.push('Public heartbeat publication failed after enable; standby retreat waits for a fresh heartbeat')
+		if (ok && higher.length > 0 && enableAutomations && isLeader(next.role)) serving = true
+		if (ok && !enableAutomations) { serving = false; awaitingEnableConfirmation = false }
+		if (higher.length === 0 && isLeader(next.role)) {
+			if (!ok) enableConfirmed = false
+			else {
+				try {
+					const warnings = await deps.publishHeartbeat(active)
+					if (!active()) return
+					enableConfirmed = true
+					if (warnings) next.errors.push(...warnings)
+				} catch {
+					if (!active()) return
+					enableConfirmed = false
+					next.errors.push('Public heartbeat publication failed after enable; standby retreat waits for a fresh heartbeat')
+				}
 			}
 		}
 		if (!active()) return
@@ -453,6 +473,41 @@ export function createFailoverController(deps: FailoverDeps) {
 		if (!active()) return
 		next.activeLeader = ok && isLeader(next.role) ? cfg.hostTag : null
 		emit()
+	}
+	const higherHosts = (): string[] => {
+		if (!config) return []
+		const position = config.priorityOrder.indexOf(config.hostTag)
+		return config.priorityOrder.slice(0, Math.max(0, position)).filter((host) => host !== 'ant')
+	}
+	// Heartbeat check and any local disable finish before the caller treats this message as visible.
+	const acceptMessage = async (messageId: string): Promise<boolean> => {
+		if (typeof messageId !== 'string' || messageId.length === 0 || disposed || invalidated || !config || !state) return false
+		const higher = higherHosts()
+		if (!higher.length) return enableConfirmed && isLeader(state.role)
+		if (!serving) return false
+		let confirmed = false
+		try {
+			const values = await deps.readHeartbeats(higher, () => !disposed && !invalidated)
+			if (disposed || invalidated || !config) return false
+			confirmed = higher.some((host) => heartbeatStatus(values[host], host, deps.now(), config.publicHeartbeatTtlSeconds) === 'fresh')
+		} catch {
+			return true
+		}
+		if (!confirmed) return true
+		const epoch = generation
+		const active = (): boolean => !disposed && !invalidated && epoch === generation && allowed()
+		const released = await reconcile(config.failoverAutomationPrefix, false, active)
+		if (released && state) {
+			serving = false
+			awaitingEnableConfirmation = false
+			state.role = 'standby'
+			state.desiredRole = 'standby'
+			state.activeLeader = null
+			state.automationStatus = 'applied'
+			state.checkedAt = deps.now()
+			emit()
+		}
+		return false
 	}
 	const tick = (): Promise<void> => {
 		if (disposed) return Promise.resolve()
@@ -489,6 +544,6 @@ export function createFailoverController(deps: FailoverDeps) {
 		})
 		return stopping
 	}
-	return { configure, tick, state: () => state, needsRecovery: () => recovery && ledger.entries.length > 0 && allowed(),
+	return { configure, tick, acceptMessage, state: () => state, needsRecovery: () => recovery && ledger.entries.length > 0 && allowed(),
 		invalidate: () => { invalidated = true; generation++ }, dispose, settled: () => settled }
 }

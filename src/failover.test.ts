@@ -45,6 +45,7 @@ function harness(cfg = config()) {
 		setReachable: (v: boolean) => { reachable = v }, setValues: (v: Record<string, unknown>) => { values = v },
 		setFetchError: (v: boolean) => { fetchError = v }, setCliError: (v: boolean) => { cliError = v },
 		setPublishError: () => { publishError = true },
+		at: () => now,
 		tick: async (advance = true) => { if (advance) now += 30_000; await controller.tick() }
 	}
 }
@@ -83,6 +84,12 @@ test('consecutive cycles debounce, recovery resets, and only higher peers are pr
 	assert.equal(h.state().role, 'standby')
 	assert.equal(h.state().consecutiveFailures, 0)
 	assert.deepEqual(h.state().onlineCandidates, ['laptop', 'desktop'])
+	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled'])
+	await h.tick()
+	assert.equal(h.state().role, 'standby')
+	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled'])
+	h.setValues({ laptop: { hostTag: 'laptop', timestamp: h.at() } })
+	await h.tick()
 	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled', '--disabled'])
 })
 

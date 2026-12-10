@@ -18,36 +18,15 @@ const config = (extra: Record<string, unknown>): ElectionConfig => parseConfig({
 	peerProbeIntervalSeconds: 30, failoverThreshold: 3, publicHeartbeatTtlSeconds: 180, ...extra
 }, 'linux', 'desktop', '/tmp/slack-failover-test')
 
-type Mark = { host: string; id: string; enabled: boolean; at: number }
-function intervals(marks: Mark[], host: string, until: number) {
-	const found: { start: number; end: number }[] = []
-	let open: number | null = null
-	for (const mark of marks.filter((item) => item.host === host)) {
-		if (mark.enabled && open === null) open = mark.at
-		else if (!mark.enabled && open !== null) { found.push({ start: open, end: mark.at }); open = null }
-	}
-	if (open !== null) found.push({ start: open, end: until })
-	return found
-}
-function overlap(left: { start: number; end: number }[], right: { start: number; end: number }[]) {
-	const found: { start: number; end: number; duration: number }[] = []
-	for (const a of left) for (const b of right) {
-		const start = Math.max(a.start, b.start)
-		const end = Math.min(a.end, b.end)
-		if (end > start) found.push({ start, end, duration: end - start })
-	}
-	return found
-}
 async function waitFor(ready: () => boolean) {
 	for (let i = 0; i < 40 && !ready(); i++) await new Promise<void>((resolve) => setImmediate(resolve))
 	assert.equal(ready(), true)
 }
 
-test('standby takes over after the offline threshold and yields on recovery with the measured overlap', async () => {
+test('the same switchback message id is accepted on one side after time has moved', async () => {
 	let now = T0
 	let primaryUp = true
 	let beatAt: number | null = null
-	const marks: Mark[] = []
 	const edits: string[] = []
 	const primaryRows = [task('inbox'), task('daily', { rrule: 'FREQ=DAILY', dtstart: 1_700_000_000_000, on: undefined, enabled: true })]
 	const standbyRows = [task('inbox'), task('daily', { rrule: 'FREQ=DAILY', dtstart: 1_700_000_000_000, on: undefined, enabled: true })]
@@ -55,7 +34,6 @@ test('standby takes over after the offline threshold and yields on recovery with
 		const enabled = args[3] === '--enabled'
 		edits.push(`${host}:${args[2]}:${args[3]}@${now - T0}`)
 		rows.forEach((row, index) => { if (row.id === args[2]) rows[index] = { ...row, enabled } })
-		marks.push({ host, id: args[2], enabled, at: now })
 	}
 	const cli = (host: string, rows: Record<string, unknown>[]) => async (args: string[]) => {
 		if (args[0] === 'bot') return BOTS
@@ -95,35 +73,32 @@ test('standby takes over after the offline threshold and yields on recovery with
 			await recovered.tick()
 			assert.equal(primaryRows[0].enabled, true)
 			assert.equal(standbyRows[0].enabled, true)
-			const windowMessages = 3
-			let windowPrimary = 0
-			let windowStandby = 0
-			for (let i = 0; i < windowMessages; i++) {
-				if (primaryRows[0].enabled) windowPrimary++
-				if (standbyRows[0].enabled) windowStandby++
+			const ids = ['switch-1', 'switch-2', 'switch-3']
+			const counts: Record<string, { primary: number; standby: number }> = {}
+			for (const id of ids) {
+				now += 1_000
+				const primaryAccepted = await recovered.acceptMessage(id)
+				const standbyAccepted = await standby.acceptMessage(id)
+				counts[id] = { primary: primaryAccepted ? 1 : 0, standby: standbyAccepted ? 1 : 0 }
 			}
-			await standby.tick()
-			const until = now
-			const enabledAt = marks.filter((mark) => mark.host === 'primary' && mark.id === 'inbox' && mark.enabled).at(-1)!.at
-			const disabledAt = marks.filter((mark) => mark.host === 'standby' && mark.id === 'inbox' && !mark.enabled).at(-1)!.at
-			const measuredOverlap = disabledAt - enabledAt
-			const primaryIntervals = intervals(marks, 'primary', until)
-			const standbyIntervals = intervals(marks, 'standby', until)
-			const overlaps = overlap(primaryIntervals, standbyIntervals)
-			assert.deepEqual(primaryIntervals.map((item) => ({ start: item.start - T0, end: item.end - T0 })), [{ start: 0, end: INTERVAL }, { start: 8 * INTERVAL, end: 8 * INTERVAL }])
-			assert.deepEqual(standbyIntervals.map((item) => ({ start: item.start - T0, end: item.end - T0 })), [{ start: 8 * INTERVAL, end: 8 * INTERVAL }])
-			assert.equal(overlaps.length, 0)
-			assert.equal(measuredOverlap, 0)
-			assert.ok(measuredOverlap < INTERVAL)
-			assert.equal(windowPrimary, windowMessages)
-			assert.equal(windowStandby, windowMessages)
+			assert.deepEqual(counts, {
+				'switch-1': { primary: 1, standby: 0 },
+				'switch-2': { primary: 1, standby: 0 },
+				'switch-3': { primary: 1, standby: 0 }
+			})
+			assert.equal(standbyRows[0].enabled, false)
+			assert.equal(primaryRows[0].enabled, true)
 			assert.deepEqual(edits, [
 				`primary:inbox:--enabled@0`,
 				`primary:inbox:--disabled@${INTERVAL}`,
 				`standby:inbox:--enabled@${8 * INTERVAL}`,
 				`primary:inbox:--enabled@${8 * INTERVAL}`,
-				`standby:inbox:--disabled@${8 * INTERVAL}`
+				`standby:inbox:--disabled@${8 * INTERVAL + 1_000}`
 			])
+			now += INTERVAL
+			await standby.tick()
+			assert.equal(standbyRows[0].enabled, false)
+			assert.equal(primaryRows[0].enabled, true)
 			assert.equal(primaryRows[1].enabled, true)
 			assert.equal(standbyRows[1].enabled, true)
 			assert.equal(standby.state()!.role, 'standby')
@@ -132,13 +107,15 @@ test('standby takes over after the offline threshold and yields on recovery with
 	} finally { await standby.dispose() }
 })
 
-test('a failed enable confirmation leaves the standby enabled and handling simulated messages', async () => {
+test('a failed enable confirmation keeps the standby enabled across ticks until a later confirmation', async () => {
 	let now = T0
 	let primaryUp = true
 	let beatAt: number | null = null
+	let heartbeatReads = 0
+	let failEnable = false
 	const primaryRows = [task('inbox')]
 	const standbyRows = [task('inbox')]
-	const cli = (rows: Record<string, unknown>[], failEnable: boolean) => async (args: string[]) => {
+	const cli = (rows: Record<string, unknown>[]) => async (args: string[]) => {
 		if (args[0] === 'bot') return BOTS
 		if (args[1] === 'list') return roster(rows)
 		assert.equal(args[1], 'edit')
@@ -148,12 +125,21 @@ test('a failed enable confirmation leaves the standby enabled and handling simul
 		return {}
 	}
 	const base = {
-		probe: async () => primaryUp, readHeartbeats: async () => ({ laptop: beatAt === null ? null : { hostTag: 'laptop', timestamp: beatAt } }),
+		probe: async () => primaryUp,
+		readHeartbeats: async () => { heartbeatReads++; return { laptop: beatAt === null ? null : { hostTag: 'laptop', timestamp: beatAt } } },
 		now: () => now, onState: () => {}, loadLedger: async () => null, saveLedger: async () => {}
 	}
 	const settings = { peerProbeIntervalSeconds: 30, failoverThreshold: 1, publicHeartbeatTtlSeconds: 1 }
-	const primary = createFailoverController({ ...base, cli: cli(primaryRows, false), publishHeartbeat: async () => { beatAt = now } })
-	const standby = createFailoverController({ ...base, cli: cli(standbyRows, false), publishHeartbeat: async () => {} })
+	const count = async (primary: { acceptMessage: (id: string) => Promise<boolean> }, standby: { acceptMessage: (id: string) => Promise<boolean> }, ids: string[]) => {
+		const totals = { primary: 0, standby: 0 }
+		for (const id of ids) {
+			if (await primary.acceptMessage(id)) totals.primary++
+			if (await standby.acceptMessage(id)) totals.standby++
+		}
+		return totals
+	}
+	const primary = createFailoverController({ ...base, cli: cli(primaryRows), publishHeartbeat: async () => { beatAt = now } })
+	const standby = createFailoverController({ ...base, cli: cli(standbyRows), publishHeartbeat: async () => {} })
 	primary.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop', ...settings }))
 	standby.configure(config({ hostTag: 'desktop', priorityOrder: 'laptop,desktop', peerHostMap: '{"laptop":{"hostname":"laptop.example"}}', ...settings }))
 	try {
@@ -166,25 +152,100 @@ test('a failed enable confirmation leaves the standby enabled and handling simul
 		assert.equal(primaryRows[0].enabled, false)
 		assert.equal(standbyRows[0].enabled, true)
 		primaryUp = true
-		const recovered = createFailoverController({ ...base, cli: cli(primaryRows, true), publishHeartbeat: async () => { beatAt = now }, loadLedger: async () => null, saveLedger: async () => {} })
+		failEnable = true
+		const recovered = createFailoverController({ ...base, cli: cli(primaryRows), publishHeartbeat: async () => { beatAt = now }, loadLedger: async () => null, saveLedger: async () => {} })
 		recovered.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop', ...settings }))
 		try {
-			const before = now
 			await recovered.tick()
+			heartbeatReads = 0
 			await standby.tick()
-			assert.equal(now, before)
+			assert.ok(heartbeatReads >= 1)
 			assert.equal(primaryRows[0].enabled, false)
 			assert.equal(standbyRows[0].enabled, true)
 			assert.equal(standby.state()!.role, 'standby')
 			assert.equal(recovered.state()!.activeLeader, null)
-			let primaryCount = 0
-			let standbyCount = 0
-			for (let i = 0; i < 2; i++) {
-				if (primaryRows[0].enabled) primaryCount++
-				if (standbyRows[0].enabled) standbyCount++
+			assert.deepEqual(await count(recovered, standby, ['hold-1', 'hold-2']), { primary: 0, standby: 2 })
+			assert.equal(standbyRows[0].enabled, true)
+			now += INTERVAL
+			heartbeatReads = 0
+			await standby.tick()
+			assert.ok(heartbeatReads >= 1)
+			assert.equal(primaryRows[0].enabled, false)
+			assert.equal(standbyRows[0].enabled, true)
+			assert.equal(standby.state()!.role, 'standby')
+			assert.equal(standby.state()!.automationStatus, 'applied')
+			assert.deepEqual(await count(recovered, standby, ['hold-3', 'hold-4']), { primary: 0, standby: 2 })
+			failEnable = false
+			now += 60_000
+			await recovered.tick()
+			assert.equal(beatAt, now)
+			now += 500
+			assert.deepEqual(await count(recovered, standby, ['confirm-1']), { primary: 1, standby: 0 })
+			assert.equal(primaryRows[0].enabled, true)
+			assert.equal(standbyRows[0].enabled, false)
+		} finally { await recovered.dispose() }
+	} finally { await standby.dispose() }
+})
+
+test('a missing heartbeat does not disable a serving standby when enable confirmation fails', async () => {
+	let now = T0
+	let primaryUp = false
+	let beatAt: number | null = null
+	let heartbeatReads = 0
+	let failEnable = true
+	const primaryRows = [task('inbox')]
+	const standbyRows = [task('inbox')]
+	const cli = (rows: Record<string, unknown>[], rejectEnable: () => boolean) => async (args: string[]) => {
+		if (args[0] === 'bot') return BOTS
+		if (args[1] === 'list') return roster(rows)
+		assert.equal(args[1], 'edit')
+		if (rejectEnable() && args[3] === '--enabled') throw new Error('enable not acknowledged')
+		rows.forEach((row, index) => { if (row.id === args[2]) rows[index] = { ...row, enabled: args[3] === '--enabled' } })
+		return {}
+	}
+	const settings = { peerProbeIntervalSeconds: 30, failoverThreshold: 1, publicHeartbeatTtlSeconds: 1 }
+	const base = {
+		probe: async () => primaryUp,
+		readHeartbeats: async () => { heartbeatReads++; return { laptop: beatAt === null ? null : { hostTag: 'laptop', timestamp: beatAt } } },
+		now: () => now, onState: () => {}, loadLedger: async () => null, saveLedger: async () => {}
+	}
+	const standby = createFailoverController({ ...base, cli: cli(standbyRows, () => false), publishHeartbeat: async () => {} })
+	standby.configure(config({ hostTag: 'desktop', priorityOrder: 'laptop,desktop', peerHostMap: '{"laptop":{"hostname":"laptop.example"}}', ...settings }))
+	try {
+		await standby.tick()
+		assert.equal(standbyRows[0].enabled, true)
+		primaryUp = true
+		const recovered = createFailoverController({ ...base, cli: cli(primaryRows, () => failEnable), publishHeartbeat: async () => { beatAt = now }, loadLedger: async () => null, saveLedger: async () => {} })
+		recovered.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop', ...settings }))
+		try {
+			await recovered.tick()
+			heartbeatReads = 0
+			await standby.tick()
+			assert.ok(heartbeatReads >= 1)
+			assert.equal(primaryRows[0].enabled, false)
+			assert.equal(standbyRows[0].enabled, true)
+			assert.equal(standby.state()!.role, 'standby')
+			const first = { primary: 0, standby: 0 }
+			for (const id of ['missing-1', 'missing-2']) {
+				if (await recovered.acceptMessage(id)) first.primary++
+				if (await standby.acceptMessage(id)) first.standby++
 			}
-			assert.equal(primaryCount, 0)
-			assert.equal(standbyCount, 2)
+			assert.deepEqual(first, { primary: 0, standby: 2 })
+			now += INTERVAL
+			heartbeatReads = 0
+			await standby.tick()
+			assert.ok(heartbeatReads >= 1)
+			assert.equal(primaryRows[0].enabled, false)
+			assert.equal(standbyRows[0].enabled, true)
+			failEnable = false
+			now += INTERVAL
+			await recovered.tick()
+			now += 500
+			const confirmed = { primary: 0, standby: 0 }
+			if (await recovered.acceptMessage('missing-confirmed')) confirmed.primary++
+			if (await standby.acceptMessage('missing-confirmed')) confirmed.standby++
+			assert.deepEqual(confirmed, { primary: 1, standby: 0 })
+			assert.equal(standbyRows[0].enabled, false)
 		} finally { await recovered.dispose() }
 	} finally { await standby.dispose() }
 })
