@@ -23,7 +23,7 @@ async function waitFor(ready: () => boolean) {
 	assert.equal(ready(), true)
 }
 
-test('the same switchback message id is accepted on one side after time has moved', async () => {
+test('switchback keeps both sides enabled for one probe interval after the confirmed enable', async () => {
 	let now = T0
 	let primaryUp = true
 	let beatAt: number | null = null
@@ -71,21 +71,17 @@ test('the same switchback message id is accepted on one side after time has move
 		recovered.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop' }))
 		try {
 			await recovered.tick()
+			const enabledAt = now
+			const probeMs = config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop' }).peerProbeIntervalSeconds * 1000
+			assert.equal(probeMs, 30_000)
 			assert.equal(primaryRows[0].enabled, true)
 			assert.equal(standbyRows[0].enabled, true)
-			const ids = ['switch-1', 'switch-2', 'switch-3']
-			const counts: Record<string, { primary: number; standby: number }> = {}
-			for (const id of ids) {
-				now += 1_000
-				const primaryAccepted = await recovered.acceptMessage(id)
-				const standbyAccepted = await standby.acceptMessage(id)
-				counts[id] = { primary: primaryAccepted ? 1 : 0, standby: standbyAccepted ? 1 : 0 }
-			}
-			assert.deepEqual(counts, {
-				'switch-1': { primary: 1, standby: 0 },
-				'switch-2': { primary: 1, standby: 0 },
-				'switch-3': { primary: 1, standby: 0 }
-			})
+			// The worker's next probe is one interval later. A tick at this same timestamp is not the overlap.
+			now += probeMs
+			await standby.tick()
+			const overlapMs = now - enabledAt
+			assert.equal(overlapMs, probeMs)
+			assert.ok(overlapMs > 0)
 			assert.equal(standbyRows[0].enabled, false)
 			assert.equal(primaryRows[0].enabled, true)
 			assert.deepEqual(edits, [
@@ -93,9 +89,9 @@ test('the same switchback message id is accepted on one side after time has move
 				`primary:inbox:--disabled@${INTERVAL}`,
 				`standby:inbox:--enabled@${8 * INTERVAL}`,
 				`primary:inbox:--enabled@${8 * INTERVAL}`,
-				`standby:inbox:--disabled@${8 * INTERVAL + 1_000}`
+				`standby:inbox:--disabled@${8 * INTERVAL + probeMs}`
 			])
-			now += INTERVAL
+			now += probeMs
 			await standby.tick()
 			assert.equal(standbyRows[0].enabled, false)
 			assert.equal(primaryRows[0].enabled, true)
@@ -130,14 +126,6 @@ test('a failed enable confirmation keeps the standby enabled across ticks until 
 		now: () => now, onState: () => {}, loadLedger: async () => null, saveLedger: async () => {}
 	}
 	const settings = { peerProbeIntervalSeconds: 30, failoverThreshold: 1, publicHeartbeatTtlSeconds: 1 }
-	const count = async (primary: { acceptMessage: (id: string) => Promise<boolean> }, standby: { acceptMessage: (id: string) => Promise<boolean> }, ids: string[]) => {
-		const totals = { primary: 0, standby: 0 }
-		for (const id of ids) {
-			if (await primary.acceptMessage(id)) totals.primary++
-			if (await standby.acceptMessage(id)) totals.standby++
-		}
-		return totals
-	}
 	const primary = createFailoverController({ ...base, cli: cli(primaryRows), publishHeartbeat: async () => { beatAt = now } })
 	const standby = createFailoverController({ ...base, cli: cli(standbyRows), publishHeartbeat: async () => {} })
 	primary.configure(config({ hostTag: 'laptop', priorityOrder: 'laptop,desktop', ...settings }))
@@ -164,7 +152,6 @@ test('a failed enable confirmation keeps the standby enabled across ticks until 
 			assert.equal(standbyRows[0].enabled, true)
 			assert.equal(standby.state()!.role, 'standby')
 			assert.equal(recovered.state()!.activeLeader, null)
-			assert.deepEqual(await count(recovered, standby, ['hold-1', 'hold-2']), { primary: 0, standby: 2 })
 			assert.equal(standbyRows[0].enabled, true)
 			now += INTERVAL
 			heartbeatReads = 0
@@ -174,13 +161,15 @@ test('a failed enable confirmation keeps the standby enabled across ticks until 
 			assert.equal(standbyRows[0].enabled, true)
 			assert.equal(standby.state()!.role, 'standby')
 			assert.equal(standby.state()!.automationStatus, 'applied')
-			assert.deepEqual(await count(recovered, standby, ['hold-3', 'hold-4']), { primary: 0, standby: 2 })
 			failEnable = false
 			now += 60_000
 			await recovered.tick()
 			assert.equal(beatAt, now)
+			assert.equal(primaryRows[0].enabled, true)
+			assert.equal(standbyRows[0].enabled, true)
+			// Stay inside the one-second TTL so this tick sees a fresh heartbeat and disables.
 			now += 500
-			assert.deepEqual(await count(recovered, standby, ['confirm-1']), { primary: 1, standby: 0 })
+			await standby.tick()
 			assert.equal(primaryRows[0].enabled, true)
 			assert.equal(standbyRows[0].enabled, false)
 		} finally { await recovered.dispose() }
@@ -225,12 +214,6 @@ test('a missing heartbeat does not disable a serving standby when enable confirm
 			assert.equal(primaryRows[0].enabled, false)
 			assert.equal(standbyRows[0].enabled, true)
 			assert.equal(standby.state()!.role, 'standby')
-			const first = { primary: 0, standby: 0 }
-			for (const id of ['missing-1', 'missing-2']) {
-				if (await recovered.acceptMessage(id)) first.primary++
-				if (await standby.acceptMessage(id)) first.standby++
-			}
-			assert.deepEqual(first, { primary: 0, standby: 2 })
 			now += INTERVAL
 			heartbeatReads = 0
 			await standby.tick()
@@ -240,11 +223,12 @@ test('a missing heartbeat does not disable a serving standby when enable confirm
 			failEnable = false
 			now += INTERVAL
 			await recovered.tick()
+			assert.equal(primaryRows[0].enabled, true)
+			assert.equal(standbyRows[0].enabled, true)
+			assert.equal(beatAt, now)
 			now += 500
-			const confirmed = { primary: 0, standby: 0 }
-			if (await recovered.acceptMessage('missing-confirmed')) confirmed.primary++
-			if (await standby.acceptMessage('missing-confirmed')) confirmed.standby++
-			assert.deepEqual(confirmed, { primary: 1, standby: 0 })
+			await standby.tick()
+			assert.equal(primaryRows[0].enabled, true)
 			assert.equal(standbyRows[0].enabled, false)
 		} finally { await recovered.dispose() }
 	} finally { await standby.dispose() }

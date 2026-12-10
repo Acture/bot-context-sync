@@ -52,6 +52,12 @@ function harness(cfg = config()) {
 
 test('strict priorities, host normalization, numeric bounds, and safe address mapping', () => {
 	assert.deepEqual(parseFailoverConfig({ priorityOrder: ' Laptop , DESKTOP ' }).priorityOrder, ['laptop', 'desktop'])
+	const omitted = parseFailoverConfig({ priorityOrder: 'laptop' })
+	assert.equal(omitted.peerProbeIntervalSeconds, 30)
+	assert.equal(omitted.failoverErrors.length, 0)
+	const atCap = parseFailoverConfig({ priorityOrder: 'laptop', peerProbeIntervalSeconds: 3600 })
+	assert.equal(atCap.peerProbeIntervalSeconds, 3600)
+	assert.equal(atCap.failoverErrors.length, 0)
 	assert.equal(parseConfig({ hostTag: ' ＡＮＴ ' }).hostTag, 'ant')
 	for (const priorityOrder of ['', 'a,a', 'A, a', '../a,b', 'a,,b', 'a/b,b', 'a.,b', 'a,constructor,constructor']) assert.ok(parseFailoverConfig({ priorityOrder }).failoverErrors.length)
 	for (const key of ['peerProbeIntervalSeconds', 'failoverThreshold', 'publicHeartbeatTtlSeconds']) {
