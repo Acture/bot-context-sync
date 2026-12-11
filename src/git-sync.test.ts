@@ -890,6 +890,49 @@ test('without a git identity, sync commits are made as the device', async () => 
 	}
 })
 
+for (const configured of [false, true]) {
+	test(`rebase keeps the original author with ${configured ? 'a configured' : 'no usable'} Git committer identity`, async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-rebase-identity-demo-'))
+		const saved = Object.entries(process.env).filter(([name]) => /^(GIT_|EMAIL$)/i.test(name))
+		for (const [name] of saved) delete process.env[name]
+		process.env.GIT_CONFIG_NOSYSTEM = '1'
+		let fixture: Fixture | undefined
+		try {
+			const cfg = path.join(root, 'isolated.gitconfig')
+			const text = `[user]\n\tuseConfigOnly = true\n\tname = Fixture User\n${configured ? '\temail = fixture-user@example.invalid\n' : ''}`
+			fs.writeFileSync(cfg, text, 'utf8')
+			process.env.GIT_CONFIG_GLOBAL = cfg
+			const f = await setupBareAndClones()
+			fixture = f
+			const atB = ['-C', f.hostBDir]
+			if (configured) assert.match(await git([...atB, 'var', 'GIT_COMMITTER_IDENT']), /^Fixture User <fixture-user@example\.invalid>/)
+			else await assert.rejects(git([...atB, 'var', 'GIT_COMMITTER_IDENT']))
+			writeFile(f.hostADir, 'bots/alpha/log/remote-demo.md', 'remote fixture\n')
+			assert.equal((await runGitSync(opts(f, f.hostADir, 'host-a', { gitConfigPath: cfg }))).outcome, 'pushed')
+			const local = 'bots/alpha/log/local-demo.md'
+			writeFile(f.hostBDir, local, 'local fixture\n')
+			await git([...atB, 'add', '--', local])
+			await git([...atB, '-c', 'user.email=seed@example.invalid', 'commit', '--author=Original Writer <original@example.invalid>', '-m', 'local fixture'])
+			const before = await git([...atB, 'rev-parse', 'HEAD'])
+			const configBefore = fs.readFileSync(path.join(f.hostBDir, '.git', 'config'))
+			if (!configured) writeFile(f.hostBDir, 'bots/alpha/rules.md', 'unstaged fixture edit\n')
+			const result = await runGitSync(opts(f, f.hostBDir, 'host-b', { gitConfigPath: cfg }))
+			assert.equal(result.outcome, 'pushed', result.message)
+			assert.ok((await git([...atB, 'rev-parse', 'HEAD'])) !== before, 'the local commit was replayed')
+			assert.equal(await git(['--git-dir', f.bare, 'log', '-1', '--format=%an <%ae>%n%cn <%ce>', 'main']),
+				`Original Writer <original@example.invalid>\n${configured ? 'Fixture User <fixture-user@example.invalid>' : 'host-b <host-b@bot-context-sync.invalid>'}`)
+			if (!configured) assert.equal(readText(path.join(f.hostBDir, 'bots/alpha/rules.md')), 'unstaged fixture edit\n')
+			assert.deepEqual(fs.readFileSync(path.join(f.hostBDir, '.git', 'config')), configBefore)
+			assert.equal(fs.readFileSync(cfg, 'utf8'), text)
+		} finally {
+			for (const name of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']) delete process.env[name]
+			for (const [name, value] of saved) process.env[name] = value
+			if (fixture) removeGitFixture(fixture.root)
+			removeGitFixture(root)
+		}
+	})
+}
+
 test('a large batch of changes commits without hitting command-line or output limits', async () => {
 	const f = await setupBareAndClones()
 	try {

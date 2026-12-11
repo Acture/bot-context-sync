@@ -806,6 +806,17 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 
 	const skip = { prefix: [] as string[], skipped: [] as string[] }
 	const git = repoGit(gitBinary, repoDir, env, skip)
+	const syncCommitIdentity = async (): Promise<string[]> => {
+		try {
+			await git(['var', 'GIT_COMMITTER_IDENT'])
+			return []
+		} catch {
+			const email = `${options.hostTag}@bot-context-sync.invalid`
+			const note = `git has no user.name/user.email on this computer; sync commits are made as "${options.hostTag} <${email}>"`
+			if (!notes.includes(note)) notes.push(note)
+			return ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${email}`]
+		}
+	}
 	const headSha = (): Promise<string | null> =>
 		git(['rev-parse', '--short', 'HEAD']).then(
 			(r) => r.stdout.trim() || null,
@@ -1033,15 +1044,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 						staged = staged.filter((f) => !blockedSet.has(f))
 					}
 					if (staged.length > 0) {
-						const identity = await git(['var', 'GIT_COMMITTER_IDENT']).then(
-							() => [] as string[],
-							() => {
-								notes.push(
-									`git has no user.name/user.email on this computer; sync commits are made as "${options.hostTag} <${options.hostTag}@bot-context-sync.invalid>"`
-								)
-								return ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${options.hostTag}@bot-context-sync.invalid`]
-							}
-						)
+						const identity = await syncCommitIdentity()
 						// `--only`: commit exactly these paths, even if something else was staged by hand.
 						await git([
 							...identity,
@@ -1242,8 +1245,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 				pulledRemote = true
 			} else {
 				const beforeSha = (await git(['rev-parse', 'HEAD'])).stdout.trim()
+				const identity = await syncCommitIdentity()
 				try {
-					await git(['-c', 'commit.gpgsign=false', 'rebase', '--autostash', upstream])
+					await git([...identity, '-c', 'commit.gpgsign=false', 'rebase', '--autostash', upstream])
 					pulledRemote = true
 				} catch (rebaseErr) {
 					const conflictSet = new Set(await nameList(git, ['diff', '--name-only', '--diff-filter=U']).catch(() => [] as string[]))
@@ -1279,7 +1283,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const { stdout: dirtyTracked } = await git(['status', '--porcelain', '--untracked-files=no'])
 					const preserved = dirtyTracked.trim().length > 0
 					if (preserved) {
-						await git(['stash', 'push', '-m', `bot-sync-preserve-${ts}`])
+						await git([...identity, 'stash', 'push', '-m', `bot-sync-preserve-${ts}`])
 					}
 					await git(['reset', '--hard', upstream])
 
@@ -1315,10 +1319,6 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 							recoveredSet.has(f)
 						)
 						if (stagedRecovered.length > 0) {
-							const identity = await git(['var', 'GIT_COMMITTER_IDENT']).then(
-								() => [] as string[],
-								() => ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${options.hostTag}@bot-context-sync.invalid`]
-							)
 							await git([
 								...identity,
 								'-c',
