@@ -27,6 +27,7 @@ function harness(cfg = config()) {
 		cli: async (args) => {
 			calls.push(args)
 			if (cliError) throw new Error('private CLI error must not leak')
+			if (args[0] === 'bot') return { bots: [{ id: 'bot-1' }] }
 			if (args[0] === 'environment') return { environments: [] }
 			if (args[1] === 'list') return roster(rows)
 			rows = rows.map((row) => row.id === args[2] ? { ...row, enabled: args[3] === '--enabled' } : row)
@@ -44,12 +45,19 @@ function harness(cfg = config()) {
 		setReachable: (v: boolean) => { reachable = v }, setValues: (v: Record<string, unknown>) => { values = v },
 		setFetchError: (v: boolean) => { fetchError = v }, setCliError: (v: boolean) => { cliError = v },
 		setPublishError: () => { publishError = true },
+		at: () => now,
 		tick: async (advance = true) => { if (advance) now += 30_000; await controller.tick() }
 	}
 }
 
 test('strict priorities, host normalization, numeric bounds, and safe address mapping', () => {
 	assert.deepEqual(parseFailoverConfig({ priorityOrder: ' Laptop , DESKTOP ' }).priorityOrder, ['laptop', 'desktop'])
+	const omitted = parseFailoverConfig({ priorityOrder: 'laptop' })
+	assert.equal(omitted.peerProbeIntervalSeconds, 30)
+	assert.equal(omitted.failoverErrors.length, 0)
+	const atCap = parseFailoverConfig({ priorityOrder: 'laptop', peerProbeIntervalSeconds: 3600 })
+	assert.equal(atCap.peerProbeIntervalSeconds, 3600)
+	assert.equal(atCap.failoverErrors.length, 0)
 	assert.equal(parseConfig({ hostTag: ' ＡＮＴ ' }).hostTag, 'ant')
 	for (const priorityOrder of ['', 'a,a', 'A, a', '../a,b', 'a,,b', 'a/b,b', 'a.,b', 'a,constructor,constructor']) assert.ok(parseFailoverConfig({ priorityOrder }).failoverErrors.length)
 	for (const key of ['peerProbeIntervalSeconds', 'failoverThreshold', 'publicHeartbeatTtlSeconds']) {
@@ -82,6 +90,12 @@ test('consecutive cycles debounce, recovery resets, and only higher peers are pr
 	assert.equal(h.state().role, 'standby')
 	assert.equal(h.state().consecutiveFailures, 0)
 	assert.deepEqual(h.state().onlineCandidates, ['laptop', 'desktop'])
+	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled'])
+	await h.tick()
+	assert.equal(h.state().role, 'standby')
+	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled'])
+	h.setValues({ laptop: { hostTag: 'laptop', timestamp: h.at() } })
+	await h.tick()
 	assert.deepEqual(h.calls.filter((c) => c[1] === 'edit').map((c) => c[3]), ['--enabled', '--disabled'])
 })
 
@@ -134,9 +148,9 @@ test('prefix and trigger allowlist excludes schedules, mentions, mixed sources a
 		automation({ id: 'mixed', on: [{ source: 'slack', event: 'message' }, { source: 'github', event: 'comment' }] }),
 		automation({ id: 'mention', on: [{ source: 'slack', event: 'mentioned' }] }), automation({ id: 'plain', bot: null }),
 		automation({ id: '--bad' }), automation({ id: 'once', once: { by: NOW } }), automation({ id: 'remote', executionTargetType: 'ssh' }), automation({ id: 'remote-owner', schedulerOwner: 'remote_host_service' })]
-	assert.deepEqual(controlledAutomations(roster(rows), 'Slack｜'), [{ id: 'auto-1', enabled: false }])
-	assert.deepEqual(controlledAutomations({ automations: [automation()], items: [{ automationId: 'auto-1', selector: { kind: 'ssh' } }] }, 'Slack｜'), [])
-	assert.deepEqual(controlledAutomations({ automations: rows }, ''), [])
+	assert.deepEqual(controlledAutomations(roster(rows), 'Slack｜', new Set(['bot-1'])), [{ id: 'auto-1', enabled: false }])
+	assert.deepEqual(controlledAutomations({ automations: [automation()], items: [{ automationId: 'auto-1', selector: { kind: 'ssh' } }] }, 'Slack｜', new Set(['bot-1'])), [])
+	assert.deepEqual(controlledAutomations({ automations: rows }, '', new Set(['bot-1'])), [])
 	const opts = localCliOptions(['automations', 'edit', 'id', '--enabled'], { ORCA_ENVIRONMENT: 'remote', ORCA_PAIRING_CODE: 'private', ORCA_SESSION_ID: 'x', PATH: 'keep' })
 	assert.deepEqual(opts.args, ['automations', 'edit', 'id', '--enabled', '--environment', 'local', '--json'])
 	assert.deepEqual(opts.env, { PATH: 'keep' })
@@ -185,7 +199,7 @@ test('configuration changes and unload fence delayed probes and CLI actions', as
 	let resolve!: (value: boolean) => void
 	let publications = 0
 	const calls: string[][] = []
-	const controller = createFailoverController({ loadLedger: async () => null, saveLedger: async () => {}, cli: async (args) => { calls.push(args); return roster([automation()]) },
+	const controller = createFailoverController({ loadLedger: async () => null, saveLedger: async () => {}, cli: async (args) => { calls.push(args); if (args[0] === 'bot') return { bots: [{ id: 'bot-1' }] }; return roster([automation()]) },
 		probe: () => new Promise((r) => { resolve = r }), readHeartbeats: async () => ({ laptop: null }),
 		publishHeartbeat: async () => { publications++ }, now: () => NOW, onState: () => {} })
 	controller.configure(config({ failoverThreshold: 1 }))
@@ -207,6 +221,7 @@ function lifecycle(store: { ledger?: AutomationLedger; enabled: boolean }, optio
 		loadLedger: async () => store.ledger,
 		saveLedger: async (ledger) => { store.ledger = JSON.parse(JSON.stringify(ledger)) as AutomationLedger; events.push('save:' + ledger.entries.map((e) => e.phase).join(',')) },
 		cli: async (args) => {
+			if (args[0] === 'bot') return { bots: [{ id: 'bot-1' }] }
 			if (args[1] === 'list') { events.push('list'); return roster([automation({ enabled: store.enabled })]) }
 			events.push(args[3])
 			if (args[3] === '--enabled') {
@@ -232,12 +247,12 @@ test('public CLI event fixtures select only explicit null schedules and valid lo
 	const candidates = [automation(), automation({ id: 'scheduled', rrule: 'FREQ=DAILY' }), automation({ id: 'undefined', rrule: undefined }),
 		automation({ id: 'empty-bot', bot: { botId: '' } }), automation({ id: 'bad-bot', bot: { botId: '../bot' } }),
 		automation({ id: 'once', once: { at: NOW } }), automation({ id: 'empty-on', on: [] }), automation({ id: 'unknown-owner', schedulerOwner: undefined })]
-	assert.deepEqual(controlledAutomations(roster(candidates), 'Slack｜'), [{ id: 'auto-1', enabled: false }])
+	assert.deepEqual(controlledAutomations(roster(candidates), 'Slack｜', new Set(['bot-1'])), [{ id: 'auto-1', enabled: false }])
 	const store = { enabled: false }
 	const h = lifecycle(store)
 	await h.tick()
 	assert.equal(store.enabled, true)
-	assert.ok(h.events.indexOf('publish') < h.events.indexOf('--enabled'))
+	assert.ok(h.events.indexOf('--enabled') < h.events.indexOf('publish'))
 	assert.ok(h.events.indexOf('save:enable-pending') < h.events.indexOf('--enabled'))
 	assert.equal(h.controller.state()!.activeLeader, 'desktop')
 	await h.controller.dispose()
@@ -321,7 +336,7 @@ test('enable acknowledgement failure rolls back, reports desired separately, and
 	const h = lifecycle(store, { failEnable: true })
 	await h.tick()
 	assert.equal(store.enabled, false)
-	assert.deepEqual(h.events.filter((e) => ['publish', '--enabled', '--disabled'].includes(e)), ['publish', '--enabled', '--disabled'])
+	assert.deepEqual(h.events.filter((e) => ['publish', '--enabled', '--disabled'].includes(e)), ['--enabled', '--disabled'])
 	assert.equal(h.controller.state()!.desiredRole, 'leader')
 	assert.equal(h.controller.state()!.automationStatus, 'error')
 	assert.equal(h.controller.state()!.activeLeader, null)

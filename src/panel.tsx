@@ -358,6 +358,8 @@ export default function Panel() {
 			{showingAdd && state.addRoleHosts?.length ? <AddRole hosts={state.addRoleHosts} hostTag={device.hostTag} disabled={isBusy || state.running} /> : null}
 			{state.failover?.enabled ? <Card title={`Failover: ${state.failover.role}`} description={`Desired: ${state.failover.desiredRole} · Active leader: ${state.failover.activeLeader ?? 'unconfirmed'} · Automations: ${state.failover.automationStatus} · Failed cycles: ${state.failover.consecutiveFailures}`}>
 				<Stack gap="xs">
+					{state.failover.slack ? <Text size="xs">{`Slack messages: ${state.failover.slack.managed} managed (${state.failover.slack.enabled} enabled)`}</Text> : null}
+					{Object.entries(state.failover.slack?.rejected ?? {}).map(([reason, count]) => <Text key={reason} size="xs" tone="neutral">{`Excluded (${reason}): ${count}`}</Text>)}
 					{state.failover.peers.map((peer) => <Text key={peer.hostTag} size="xs">{`${peer.hostTag}: direct ${peer.direct} · heartbeat ${peer.heartbeat}`}</Text>)}
 					{state.failover.errors.map((error) => <Text key={error} tone="warning" size="xs">{error}</Text>)}
 				</Stack>

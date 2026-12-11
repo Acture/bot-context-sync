@@ -2,6 +2,7 @@ import { createConnection } from 'node:net'
 import { createHash } from 'node:crypto'
 import { slugifyHostTag } from './config.ts'
 import type { OrcaCli } from './cards.ts'
+import { automationPrefixes, emptySlackSummary, localBotIds, selectSlackMessages, type SlackAutomation, type SlackSummary } from './automation-scope.ts'
 
 export type FailoverRole = 'leader' | 'failover-leader' | 'standby' | 'partition-standby' | 'disabled'
 export type PeerAddress = { hostname: string; port: number }
@@ -36,6 +37,8 @@ export type FailoverState = {
 	peers: PeerObservation[]
 	onlineCandidates: string[]
 	automationStatus: 'unmanaged' | 'pending' | 'applied' | 'error'
+	/** Counts from a completed reconciliation. Absent when unknown or in older snapshots. */
+	slack?: SlackSummary
 	errors: string[]
 }
 export type ElectionConfig = FailoverConfig & { hostTag: string; pullOnly: boolean; repoUrl: string; scope?: string }
@@ -57,7 +60,7 @@ export function parseFailoverConfig(raw: Record<string, unknown>): FailoverConfi
 	const order = text ? text.split(',').map((s) => s.trim()) : []
 	if (!order.length || order.length > 32 || order.some((s) => !validPeerTag(s)) || new Set(order).size !== order.length) errors.push('priorityOrder requires 1–32 unique host tags (letters, digits and hyphens; comma separated)')
 	const prefix = typeof raw.failoverAutomationPrefix === 'string' ? raw.failoverAutomationPrefix : 'Slack｜'
-	if (!prefix.trim() || prefix.length > 120 || /[\x00-\x1f\x7f]/.test(prefix)) errors.push('failoverAutomationPrefix must be non-empty, single-line text (up to 120 characters)')
+	if (!automationPrefixes(prefix).length) errors.push('failoverAutomationPrefix must be non-empty, single-line text (up to 120 characters), or a comma-separated list of such prefixes')
 	const number = (key: string, fallback: number, max: number): number => {
 		if (raw[key] === undefined) return fallback
 		const v = raw[key]
@@ -132,21 +135,11 @@ export function heartbeatStatus(value: unknown, host: string, now: number, ttlSe
 	return now - at <= ttlSeconds * 1000 ? 'fresh' : 'expired'
 }
 
-/** Only bot, event-only Slack message automations. Mixed schedules/sources and mentions are excluded. */
-export function controlledAutomations(value: unknown, prefix: string): { id: string; enabled: boolean }[] {
-	if (!prefix.trim()) return []
-	const rows = record(value).automations
-	const items = record(value).items
-	if (!Array.isArray(rows) || !Array.isArray(items)) throw new Error('automation_contract_invalid')
-	const localIds = new Set(items.map(record).filter((item) => record(item.selector).kind === 'self').map((item) => item.automationId))
-	return rows.map(record).filter((a) =>
-		localIds.has(a.id) && a.executionTargetType === 'local' && a.executionTargetId === 'local' && a.schedulerOwner === 'local_host_service' &&
-		typeof a.id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(a.id) &&
-		typeof a.name === 'string' && a.name.startsWith(prefix) && typeof a.enabled === 'boolean' &&
-		typeof record(a.bot).botId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(record(a.bot).botId as string) && !a.once &&
-		a.dtstart === null && a.rrule === null &&
-		Array.isArray(a.on) && a.on.length > 0 && a.on.every((t) => record(t).source === 'slack' && record(t).event === 'message')
-	).map((a) => ({ id: a.id as string, enabled: a.enabled as boolean }))
+/** Pure Slack message tasks owned by a verified local bot. An empty prefix selects nothing and does not parse the roster. */
+export function controlledAutomations(value: unknown, prefix: string, bots: Set<string>): { id: string; enabled: boolean }[] {
+	const prefixes = automationPrefixes(prefix)
+	if (!prefixes.length) return []
+	return selectSlackMessages(value, prefixes, bots).rows.map(({ id, enabled }) => ({ id, enabled }))
 }
 
 export const isLeader = (role: FailoverRole): boolean => role === 'leader' || role === 'failover-leader'
@@ -173,7 +166,9 @@ export type FailoverDeps = {
 	stopTimeoutMs?: number
 }
 
-export type AutomationLedger = { version: 1; entries: { id: string; prefix: string; phase: 'observed' | 'enable-pending' | 'enabled' | 'disable-pending' }[] }
+export type AutomationLedger = { version: 1; entries: { id: string; prefix: string; kind?: 'event' | 'schedule'; botId?: string; phase: 'observed' | 'enable-pending' | 'enabled' | 'disable-pending' }[] }
+const RECOVERY_PAUSE = 'Slack recovery paused: ledger entry is outside pure slack.message scope, has unknown or mismatched bot ownership, or its task is gone; ledger retained and new takeover paused'
+class RecoveryPause extends Error { constructor() { super(RECOVERY_PAUSE); this.name = 'RecoveryPause' } }
 
 /** A durable intent precedes every enable; cancellation never erases an outstanding obligation. */
 export function createFailoverController(deps: FailoverDeps) {
@@ -187,14 +182,19 @@ export function createFailoverController(deps: FailoverDeps) {
 	let invalidated = false
 	let loaded = false
 	let recovery = true
+	// This host enabled the Slack tasks and is the one currently serving them.
+	let serving = false
+	// Survives later ticks after the desired role is already standby. Cleared only once a fresh heartbeat confirms the higher host's enable.
+	let awaitingEnableConfirmation = false
 	let ledger: AutomationLedger = { version: 1, entries: [] }
 	const retries = new Map<string, { attempts: number; after: number }>()
-	const emit = (): void => { if (state) deps.onState({ ...state, errors: [...state.errors] }) }
+	const emit = (): void => { if (state) deps.onState(JSON.parse(JSON.stringify(state)) as FailoverState) }
 	const allowed = (): boolean => !!config && !excludedHost(config)
 	const failed = (message: string): void => {
 		if (!state) return
 		state.activeLeader = null
 		state.automationStatus = 'error'
+		delete state.slack
 		if (!state.errors.includes(message)) state.errors.push(message)
 		emit()
 	}
@@ -206,8 +206,11 @@ export function createFailoverController(deps: FailoverDeps) {
 			const obj = record(raw)
 			if (obj.version !== 1 || !Array.isArray(obj.entries) || obj.entries.some((entry) => {
 				const e = record(entry)
+				const kindOk = e.kind === undefined || e.kind === 'event' || e.kind === 'schedule'
+				const botOk = e.botId === undefined || (typeof e.botId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(e.botId))
 				return typeof e.id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(e.id) ||
-					typeof e.prefix !== 'string' || !e.prefix.trim() || !['observed', 'enable-pending', 'enabled', 'disable-pending'].includes(String(e.phase))
+					typeof e.prefix !== 'string' || !e.prefix.trim() || !['observed', 'enable-pending', 'enabled', 'disable-pending'].includes(String(e.phase)) ||
+					!kindOk || !botOk || (e.kind === undefined) !== (e.botId === undefined)
 			})) throw new Error('Invalid automation recovery ledger')
 			ledger = JSON.parse(JSON.stringify(raw)) as AutomationLedger
 		}
@@ -221,8 +224,13 @@ export function createFailoverController(deps: FailoverDeps) {
 			throw new Error('automation_cli_failed')
 		}
 	}
-	const remember = async (id: string, prefix: string, phase: AutomationLedger['entries'][number]['phase']): Promise<void> => {
-		ledger.entries = [...ledger.entries.filter((entry) => entry.id !== id), { id, prefix, phase }]
+	const remember = async (id: string, prefix: string, phase: AutomationLedger['entries'][number]['phase'], botId?: string): Promise<void> => {
+		const previous = ledger.entries.find((entry) => entry.id === id)
+		const nextBot = botId ?? previous?.botId
+		const nextKind = botId ? 'event' as const : previous?.kind
+		if ((nextKind === undefined) !== (nextBot === undefined)) throw new Error('ledger_scope_incomplete')
+		const stored = nextKind && nextBot ? { id, prefix, kind: nextKind, botId: nextBot, phase } : { id, prefix, phase }
+		ledger.entries = [...ledger.entries.filter((entry) => entry.id !== id), stored]
 		await save()
 	}
 	const forget = async (id: string): Promise<void> => {
@@ -230,31 +238,56 @@ export function createFailoverController(deps: FailoverDeps) {
 		ledger.entries = previous.filter((entry) => entry.id !== id)
 		try { await save() } catch { ledger.entries = previous; throw new Error('Ledger persistence failed') }
 	}
-	// Recovery only edits IDs whose current public CLI record still matches the recorded scope.
+	// A ledger entry is actionable only when the live task is still a pure local Slack message.
+	// Out of scope, unknown owner, mismatched owner, or a missing task: do not edit, do not forget.
+	const slackRecoveryTarget = (roster: unknown, bots: Set<string>, entry: AutomationLedger['entries'][number]): SlackAutomation | null => {
+		const rows = record(roster).automations
+		if (!Array.isArray(rows)) throw new Error('automation_contract_invalid')
+		if (rows.filter((value) => record(value).id === entry.id).length !== 1) return null
+		if (entry.kind !== undefined && entry.kind !== 'event') return null
+		const prefixes = automationPrefixes(entry.prefix)
+		if (!prefixes.length) return null
+		const selected = selectSlackMessages(roster, prefixes, bots).rows.find((row) => row.id === entry.id)
+		if (!selected || (entry.botId !== undefined && entry.botId !== selected.botId)) return null
+		return selected
+	}
 	const cleanup = async (): Promise<boolean> => {
 		if (!allowed()) return ledger.entries.length === 0
 		if (!ledger.entries.length) return true
 		try {
+			const bots = localBotIds(await attempt('cleanup:bots', () => deps.cli(['bot', 'list'])))
+			if (!allowed()) return false
 			const roster = await attempt('cleanup:list', () => deps.cli(['automations', 'list']))
-			for (const entry of [...ledger.entries]) {
+			const plan: { entry: AutomationLedger['entries'][number]; row: SlackAutomation }[] = []
+			for (const entry of ledger.entries) {
+				if (!allowed()) return false
+				const row = slackRecoveryTarget(roster, bots, entry)
+				// One unsafe entry pauses the whole recovery, including entries that would otherwise be cleaned.
+				if (!row) throw new RecoveryPause()
+				plan.push({ entry, row })
+			}
+			for (const { entry, row } of plan) {
 				if (!allowed()) return false
 				if (entry.phase === 'observed') { await forget(entry.id); continue }
-				const row = controlledAutomations(roster, entry.prefix).find((row) => row.id === entry.id)
-				if (!row) throw new Error('Managed automation no longer matches its recorded local scope')
 				if (row.enabled) {
-					await remember(entry.id, entry.prefix, 'disable-pending')
+					await remember(entry.id, entry.prefix, 'disable-pending', row.botId)
 					if (!allowed()) return false
 					await attempt(`${entry.id}:false`, () => deps.cli(['automations', 'edit', entry.id, '--disabled']))
 				}
 				await forget(entry.id)
 			}
 			return true
-		} catch { failed('Controlled automation recovery incomplete; durable ledger retained (bounded retry)'); return false }
+		} catch (error) {
+			failed(error instanceof RecoveryPause ? RECOVERY_PAUSE : 'Controlled automation recovery incomplete; durable ledger retained (bounded retry)')
+			return false
+		}
 	}
 	const configure = (cfg: ElectionConfig): void => {
 		if (disposed) return
 		invalidated = false
 		if (JSON.stringify(cfg) === JSON.stringify(config)) return
+		serving = false
+		awaitingEnableConfirmation = false
 		config = cfg
 		generation++
 		recovery = true
@@ -262,27 +295,51 @@ export function createFailoverController(deps: FailoverDeps) {
 		emit()
 	}
 	const reconcile = async (prefix: string, enabled: boolean, active: () => boolean): Promise<boolean> => {
-		if (!allowed() || !prefix.trim()) return false
+		const prefixes = automationPrefixes(prefix)
+		if (!allowed() || !prefixes.length) return false
+		const summary = emptySlackSummary()
+		if (state) delete state.slack
 		try {
-			const rows = await attempt(`list:${prefix}:${enabled}`, async () => controlledAutomations(await deps.cli(['automations', 'list']), prefix))
-			for (const row of rows) {
+			const bots = localBotIds(await attempt('bots:list', () => deps.cli(['bot', 'list'])))
+			if (!active()) return false
+			const loaded = await attempt(`list:${prefix}:${enabled}`, async () => {
+				const roster = await deps.cli(['automations', 'list'])
+				return { roster, selection: selectSlackMessages(roster, prefixes, bots) }
+			})
+			if (!active() || !allowed()) return false
+			// Scope and ownership are checked against this roster before any remember, forget, or edit.
+			for (const entry of ledger.entries) {
+				if (!active() || !allowed()) return false
+				if (!slackRecoveryTarget(loaded.roster, bots, entry)) throw new RecoveryPause()
+			}
+			const selection = loaded.selection
+			summary.rejected = selection.rejected
+			for (const row of selection.rows) {
 				if (!active() || !allowed()) return false
 				if (row.enabled === enabled) {
-					if (!ledger.entries.some((entry) => entry.id === row.id)) await remember(row.id, prefix, 'observed')
+					if (!ledger.entries.some((entry) => entry.id === row.id)) await remember(row.id, row.prefix, 'observed', row.botId)
+					summary.managed++; if (enabled) summary.enabled++
 					continue
 				}
-				await remember(row.id, prefix, enabled ? 'enable-pending' : 'disable-pending')
+				await remember(row.id, row.prefix, enabled ? 'enable-pending' : 'disable-pending', row.botId)
 				if (!active() || !allowed()) return false
 				try { await attempt(`${row.id}:${enabled}`, () => deps.cli(['automations', 'edit', row.id, enabled ? '--enabled' : '--disabled'])) }
 				catch { recovery = true; return false }
 				if (enabled) {
-					await remember(row.id, prefix, 'enabled')
+					await remember(row.id, row.prefix, 'enabled', row.botId)
 					// A submitted enable may complete after disable/unload. Compensate while alive.
 					if (!active()) { recovery = true; await cleanup(); return false }
 				} else await forget(row.id)
+				summary.managed++; if (enabled) summary.enabled++
 			}
-			return active()
-		} catch { recovery = true; return false }
+			if (!active()) return false
+			if (state) state.slack = summary
+			return true
+		} catch (error) {
+			if (error instanceof RecoveryPause) failed(RECOVERY_PAUSE)
+			recovery = true
+			return false
+		}
 	}
 	const run = async (): Promise<void> => {
 		if (!config || !state || disposed || invalidated) return
@@ -306,10 +363,13 @@ export function createFailoverController(deps: FailoverDeps) {
 			recovery = false
 		}
 		if (!cfg.failoverEnabled) { state.automationStatus = 'unmanaged'; state.errors = []; emit(); return }
-		if (!isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
+		// Non-leaders debounce. A host that still holds the tasks keeps evaluating, so a missing confirmation cannot expire into a disable.
+		if (!awaitingEnableConfirmation && !isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
 		const next: FailoverState = { ...state, activeLeader: null, checkedAt: deps.now(), errors: [...cfg.failoverErrors], peers: [], onlineCandidates: [] }
+		delete next.slack
 		const position = cfg.priorityOrder.indexOf(cfg.hostTag)
 		const higher = cfg.priorityOrder.slice(0, Math.max(0, position)).filter((h) => h !== 'ant')
+		let holdAutomations = false
 		if (position < 0) next.errors.push('This host is not in priorityOrder')
 		if (!cfg.repoUrl) next.errors.push('Configure a shared repository before enabling failover')
 		if (state.checkedAt !== null && deps.now() < state.checkedAt) next.errors.push('Local clock moved backwards; promotion suppressed')
@@ -320,6 +380,9 @@ export function createFailoverController(deps: FailoverDeps) {
 			next.role = 'leader'
 			next.consecutiveFailures = 0
 		} else {
+			// Only an established failback wait survives later observation failures.
+			// Startup and pre-failback partition suppression keep their existing behavior.
+			holdAutomations = awaitingEnableConfirmation
 			let addresses = { ...cfg.peerHostMap }
 			if (higher.some((h) => !addresses[h])) {
 				try { addresses = { ...pairedAddresses(await deps.cli(['environment', 'list']), higher), ...addresses } }
@@ -332,6 +395,22 @@ export function createFailoverController(deps: FailoverDeps) {
 			if (next.peers.some((p) => p.direct === 'reachable')) {
 				next.role = 'standby'
 				next.consecutiveFailures = 0
+				// Desired role becomes standby on the first yield. The hold has to outlive that role, and a missing heartbeat is not a confirmation.
+				if (isLeader(state.role) || awaitingEnableConfirmation || serving) {
+					try {
+						const values = await deps.readHeartbeats(higher, active)
+						if (!active()) return
+						for (const peer of next.peers) peer.heartbeat = heartbeatStatus(values[peer.hostTag], peer.hostTag, deps.now(), cfg.publicHeartbeatTtlSeconds)
+						const confirmed = next.peers.some((p) => p.direct === 'reachable' && p.heartbeat === 'fresh')
+						holdAutomations = !confirmed
+						if (!confirmed) awaitingEnableConfirmation = true
+					} catch {
+						if (!active()) return
+						holdAutomations = true
+						awaitingEnableConfirmation = true
+						next.errors.push('Fresh Git heartbeat check failed; automation retreat suppressed')
+					}
+				}
 			} else {
 				next.consecutiveFailures = Math.min(cfg.failoverThreshold, state.consecutiveFailures + 1)
 				next.role = 'standby'
@@ -341,8 +420,10 @@ export function createFailoverController(deps: FailoverDeps) {
 						const values = await deps.readHeartbeats(higher, active)
 						if (!active()) return
 						for (const peer of next.peers) peer.heartbeat = heartbeatStatus(values[peer.hostTag], peer.hostTag, deps.now(), cfg.publicHeartbeatTtlSeconds)
-						if (next.peers.some((p) => p.heartbeat === 'fresh')) next.role = 'partition-standby'
-						else if (next.peers.every((p) => ['expired', 'missing'].includes(p.heartbeat))) next.role = 'failover-leader'
+						if (next.peers.some((p) => p.heartbeat === 'fresh')) {
+							next.role = 'partition-standby'
+							holdAutomations = false
+						} else if (next.peers.every((p) => ['expired', 'missing'].includes(p.heartbeat))) next.role = 'failover-leader'
 						else { next.role = 'partition-standby'; next.errors.push('Invalid or future public heartbeat; promotion suppressed') }
 					} catch { next.role = 'partition-standby'; next.errors.push('Fresh Git heartbeat check failed; promotion suppressed') }
 				}
@@ -354,24 +435,44 @@ export function createFailoverController(deps: FailoverDeps) {
 		next.automationStatus = 'pending'
 		state = next
 		emit()
-		// The transaction rechecks higher heartbeats against its fetched tree before publishing.
-		// No enable may be issued until this publication has been acknowledged.
-		if (isLeader(next.role)) {
+		// Promotion rechecks higher heartbeats and publishes before any enable.
+		// The highest-priority host enables first and publishes only after that edit is confirmed.
+		if (higher.length > 0 && isLeader(next.role)) {
 			try { const warnings = await deps.publishHeartbeat(active); if (warnings && active()) next.errors.push(...warnings) }
 			catch {
 				if (!active()) return
 				next.role = 'partition-standby'
+				// A failed publication still withdraws this host, including during failback.
+				holdAutomations = false
 				next.errors.push('Public heartbeat publication failed; promotion suppressed')
 			}
 		}
 		if (!active()) return
+		const enableAutomations = holdAutomations || isLeader(next.role)
 		const ok = !cfg.failoverErrors.some((e) => e.startsWith('failoverAutomationPrefix')) &&
-			await reconcile(cfg.failoverAutomationPrefix, isLeader(next.role), active)
+			await reconcile(cfg.failoverAutomationPrefix, enableAutomations, active)
+		if (!active()) return
+		if (ok && higher.length > 0 && enableAutomations && isLeader(next.role)) serving = true
+		if (ok && !enableAutomations) { serving = false; awaitingEnableConfirmation = false }
+		// The highest-priority host publishes only after the enable edit is confirmed. There is no message gate.
+		if (ok && higher.length === 0 && isLeader(next.role)) {
+			try {
+				const warnings = await deps.publishHeartbeat(active)
+				if (!active()) return
+				if (warnings) next.errors.push(...warnings)
+			} catch {
+				if (!active()) return
+				next.errors.push('Public heartbeat publication failed after enable; standby retreat waits for a fresh heartbeat')
+			}
+		}
 		if (!active()) return
 		next.automationStatus = ok ? 'applied' : 'error'
 		if (!ok) {
-			next.errors.push('Controlled automation update failed; check local CLI (bounded retry)')
-			if (isLeader(next.role)) { recovery = true; await cleanup() }
+			const paused = next.errors.includes(RECOVERY_PAUSE)
+			if (!paused) next.errors.push('Controlled automation update failed; check local CLI (bounded retry)')
+			// A pause already retained the ledger. Cleanup stays for the next tick so this one does not write.
+			if (!paused && isLeader(next.role)) { recovery = true; await cleanup() }
+			delete next.slack
 		}
 		if (!active()) return
 		next.activeLeader = ok && isLeader(next.role) ? cfg.hostTag : null
@@ -392,6 +493,7 @@ export function createFailoverController(deps: FailoverDeps) {
 		generation++
 		if (state) {
 			state = { ...state, enabled: false, lifecycle: 'stopped', role: 'disabled', desiredRole: 'disabled', activeLeader: null, checkedAt: null, onlineCandidates: [], automationStatus: 'pending' }
+			delete state.slack
 			emit()
 		}
 		const finish = settled = (async () => {
