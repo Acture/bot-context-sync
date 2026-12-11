@@ -544,6 +544,7 @@ test('private legacy identity paths cannot be selected as ledgers or logs', () =
 test('outbound commits validate stored avatar bytes and mode rather than the working file', async () => {
 	const f = await setupBareAndClones()
 	try {
+		await git(['-C', f.hostADir, 'config', 'diff.ignoreSubmodules', 'all'])
 		const asset = 'bots/alpha/avatar.png'
 		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
 		const commit = async (message: string) => {

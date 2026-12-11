@@ -136,6 +136,33 @@ test('mount only touches current role bots; prune removes stale links but never 
 	}
 })
 
+test('explicit repair replaces an old deleted role target but keeps foreign dangling links', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'links-repair-demo-'))
+	try {
+		const orcaRoot = path.join(root, 'profile')
+		const repoDir = path.join(root, 'clone')
+		const roles = path.join(repoDir, 'bots')
+		const old = path.join(roles, 'alpha')
+		const next = path.join(roles, 'beta')
+		const outside = path.join(root, 'outside')
+		for (const dir of [path.join(repoDir, '.git'), old, next, outside]) fs.mkdirSync(dir, { recursive: true })
+		const localLink = path.join(writeBot(orcaRoot, 'local', 'Beta'), 'shared')
+		const foreignLink = path.join(writeBot(orcaRoot, 'foreign', 'Beta'), 'shared')
+		makeLink(old, localLink)
+		makeLink(outside, foreignLink)
+		fs.rmdirSync(old)
+		fs.rmdirSync(outside)
+		const options = { orcaRoot, repoDir, hostTag: 'host-demo', roles: ROLES }
+		assert.equal(inspectBotLinks(options).mounts.every((entry) => !entry.sharedLinked), true)
+		assert.equal(mountBotLinks(options).errors.length, 1)
+		assert.equal(fs.realpathSync(localLink), fs.realpathSync(next))
+		assert.ok(fs.lstatSync(foreignLink).isSymbolicLink())
+		assert.equal(fs.existsSync(foreignLink), false)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('stale cleanup never mutates a bot directory overlapping the clone or a dangling link', () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'links-boundary-demo-'))
 	try {

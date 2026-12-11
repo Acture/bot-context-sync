@@ -277,6 +277,17 @@ test('MCP get_host_identity reads .host before HOST.md', async () => {
 	const { root, orcaRoot, bot } = setup('bot-host-mcp-')
 	try {
 		const dir = bot('bot', 'Alpha assistant@host-c')
+		const withoutIdentity = await callGetHostIdentity(dir, root)
+		const taglessText = 'Hand-written host-demo note, not a device tag.\n'
+		fs.writeFileSync(path.join(dir, 'HOST.md'), taglessText)
+		const tagless = await callGetHostIdentity(dir, root)
+		assert.equal(tagless.hostTag, withoutIdentity.hostTag)
+		assert.equal(tagless.hostIdentity, taglessText)
+		assert.equal(path.basename(tagless.hostFile ?? ''), 'HOST.md')
+
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-a'))
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-a')
+		fs.unlinkSync(path.join(orcaRoot, '.host'))
 		fs.writeFileSync(path.join(dir, 'HOST.md'), '- 主机标识：`host-d`（legacy）\n', 'utf8')
 		const legacy = await callGetHostIdentity(dir, root)
 		assert.equal(legacy.hostTag, 'host-d')

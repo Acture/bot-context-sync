@@ -50,7 +50,7 @@ async function outboundAssetProblem(git: Git, range: string): Promise<string | n
 	const checked = new Set<string>()
 	let remaining = budget
 	try {
-		const { stdout } = await git(['--no-replace-objects', 'log', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '--format=', '-z', range], { maxBuffer: MAX_PNG_BYTES })
+		const { stdout } = await git(['--no-replace-objects', 'log', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '--format=', '-z', range], { maxBuffer: MAX_PNG_BYTES })
 		const fields = stdout.split('\0')
 		for (let i = 0; i < fields.length - 1; i += 2) {
 			const record = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([A-Z])$/.exec(fields[i].trim())

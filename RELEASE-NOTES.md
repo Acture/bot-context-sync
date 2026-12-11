@@ -2,6 +2,7 @@
 
 - Local bots can read the device identity from `.host/identity.md` through a directory link (a junction on Windows). The plugin preserves the old device tag and identity text during migration, still reads legacy identities, and leaves hand-edited `HOST.md` files alone. Older plugin versions cannot read the new directory layout on the same device; see the README before downgrading.
 - Sync Now and Repair Links generate a local 512×512 `avatar.png` from the shared role's base PNG and an optional host badge. Invalid assets and manually replaced avatars are left alone. Only the designated shared artwork paths sync; generated bot avatars and local host files stay off the shared repository.
+- Use the exact device tag as the `fleet.json` key for a badge. Sync verifies at most 64 distinct PNG blobs and 32 MiB of PNG data per push, and up to 8 MiB of Git path records. Publish large artwork imports in separate, successfully synced batches (see README).
 - Generating the PNG does not change Orca's saved avatar selection or replace a selected mascot. Select the generated PNG manually in Orca's avatar picker.
 - Sync uses the same fallback Git committer identity for rebases and conflict recovery as it does for commits, including on Windows installations without a configured Git name and email.
 

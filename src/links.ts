@@ -166,13 +166,19 @@ function pathsOverlap(a: string, b: string): boolean {
 	}
 }
 
-function isManagedSharedTarget(target: string, root: string): boolean {
-	if (!isInside(target, path.join(root, 'bots'))) return false
+function isManagedSharedTarget(target: string, root: string, allowDeletedRole = false): boolean {
+	const roles = path.join(root, 'bots')
+	if (!isInside(target, roles)) return false
 	try {
 		if (!isDirectDirectory(root)) return false
+		const stat = statIfPresent(target)
+		if (stat === null) {
+			return allowDeletedRole && !path.relative(roles, path.dirname(target)) &&
+				!windowsPathProblem(path.basename(target)) && isDirectDirectory(roles)
+		}
 		const actualRoot = fs.realpathSync.native(root)
 		const actual = fs.realpathSync.native(target)
-		return fs.lstatSync(target).isDirectory() && !path.relative(path.join(actualRoot, path.relative(root, target)), actual)
+		return stat.isDirectory() && !path.relative(path.join(actualRoot, path.relative(root, target)), actual)
 	} catch {
 		return false
 	}
@@ -209,7 +215,9 @@ function ensureDirLink(linkPath: string, targetPath: string, platform: NodeJS.Pl
 			return
 		}
 		const actual = readLinkTarget(linkPath)
-		if (!repair || actual === null || !isManagedSharedTarget(actual, repoDir)) throw new Error(`Refusing to replace unmanaged or mismatched link: ${linkPath}`)
+		if (!repair || actual === null || !isManagedSharedTarget(actual, repoDir, path.basename(linkPath) === 'shared')) {
+			throw new Error(`Refusing to replace unmanaged or mismatched link: ${linkPath}`)
+		}
 		removeLinkOnly(linkPath)
 	}
 	fs.symlinkSync(targetPath, linkPath, directoryLinkType(platform))

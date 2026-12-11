@@ -51,8 +51,10 @@ function readHostIdentity() {
 	const botRoot = profileRootForBot(cwd)
 	const local = readLocalHostIdentity(cwd)
 	const authority = botRoot ? readLocalHostIdentity(botRoot) : null
-	if (authority && (!local || authority.hostTag !== local.hostTag)) return authority
-	return local ?? (cwd === home || botRoot === home ? null : readLocalHostIdentity(home))
+	if (authority?.hostTag && authority.hostTag !== local?.hostTag) return authority
+	if (local?.hostTag) return local
+	const installed = cwd === home || botRoot === home ? null : readLocalHostIdentity(home)
+	return installed?.hostTag ? installed : local ?? authority ?? installed
 }
 
 function profileRootForBot(dir) {
@@ -79,6 +81,7 @@ function readLocalHostIdentity(dir) {
 			// Not a recognized link.
 		}
 	}
+	let fallback = null
 	for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
 		try {
 			if (file === identity) {
@@ -92,11 +95,12 @@ function readLocalHostIdentity(dir) {
 			const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
 				.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
 			if (hostTag) return { path: file, text, hostTag }
+			if (file === legacy || file === hidden) fallback ??= { path: file, text, hostTag: null }
 		} catch {
 			// Try the compatible layout when a file is missing or unreadable.
 		}
 	}
-	return null
+	return fallback
 }
 
 function resolveHostTag() {

@@ -31,6 +31,6 @@ export function isDirectDirectory(dir: string): boolean {
 	return !path.relative(path.join(parent, path.basename(dir)), fs.realpathSync.native(dir)) && stat.dev === fs.statSync(parent).dev
 }
 
-export function sameFile(a: fs.Stats, b: fs.Stats): boolean {
+export function sameFile(a: Pick<fs.Stats, 'dev' | 'ino'>, b: Pick<fs.Stats, 'dev' | 'ino'>): boolean {
 	return a.dev === b.dev && a.ino === b.ino
 }

@@ -79,7 +79,8 @@ export function syncHostLogo(hostDir: string, repoDir: string, source: unknown, 
 	}
 }
 
-type Ledger = { input: string; output: string; previous?: string }
+type PendingAvatar = { digest: string; dev: number; ino: number }
+type Ledger = { input: string; output: string; pending?: PendingAvatar }
 const isDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 
 function readLedger(file: string): Ledger | null {
@@ -89,7 +90,11 @@ function readLedger(file: string): Ledger | null {
 	if (!raw || typeof raw !== 'object' || !('input' in raw) || !isDigest(raw.input) || !('output' in raw) || !isDigest(raw.output)) {
 		throw new Error('Invalid avatar ownership record')
 	}
-	return { input: raw.input, output: raw.output, previous: 'previous' in raw && isDigest(raw.previous) ? raw.previous : undefined }
+	const pending = 'pending' in raw ? raw.pending : null
+	const recovery = pending && typeof pending === 'object' && 'digest' in pending && isDigest(pending.digest) &&
+		'dev' in pending && typeof pending.dev === 'number' && 'ino' in pending && typeof pending.ino === 'number' && pending.ino > 0
+		? { digest: pending.digest, dev: pending.dev, ino: pending.ino } : undefined
+	return { input: raw.input, output: raw.output, pending: recovery }
 }
 
 export function syncBotAvatar(bot: { botDir: string; repoDir: string; role: string; sharedLinked: boolean }, logo: HostLogo, write: boolean): AvatarState {
@@ -111,7 +116,8 @@ export function syncBotAvatar(bot: { botDir: string; repoDir: string; role: stri
 				const current = readSmallFile(output, MAX_PNG_BYTES)
 				if (!current) return state('existing')
 				previous = digest(current)
-				if (previous !== ledger.output && previous !== ledger.previous) return state('existing')
+				const pending = ledger.pending
+				if (previous !== ledger.output && !(pending?.digest === previous && sameFile(existing, pending))) return state('existing')
 			}
 		} catch {
 			return state(existing ? 'existing' : 'invalid')
@@ -121,18 +127,26 @@ export function syncBotAvatar(bot: { botDir: string; repoDir: string; role: stri
 		const bytes = file && readSmallFile(file, MAX_PNG_BYTES)
 		if (!bytes) return state('not-generated')
 		const input = digest(`${AVATAR_ALGORITHM}:${digest(bytes)}:${logo.kind === 'ready' ? logo.digest : 'no-logo'}`)
-		if (ledger?.input === input && previous === ledger.output) return state('generated')
+		if (ledger?.input === input && previous === ledger.output) {
+			if (write && ledger.pending) writeAtomically(ledgerFile, JSON.stringify({ input, output: ledger.output }))
+			return state('generated')
+		}
 		const base = decodePng(bytes)
 		if (!write) return state('not-generated')
 		const png = encodePng(composeAvatar(base, logo.kind === 'ready' ? logo.image : undefined))
-		const next: Ledger = { input, output: digest(png), previous }
-		// Record both digests first so either version of the output is recognized after interruption.
-		writeAtomically(ledgerFile, JSON.stringify(next), !ledger)
-		if (previous !== next.output) writeAtomically(output, png, !existing, () => {
+		const next: Ledger = { input, output: digest(png) }
+		const replacing = previous !== next.output
+		// Recovery requires the exact file that was present before an interrupted replacement.
+		const pending = replacing && existing && previous && existing.ino > 0
+			? { digest: previous, dev: existing.dev, ino: existing.ino } : undefined
+		writeAtomically(ledgerFile, JSON.stringify({ ...next, pending }), !ledger)
+		if (replacing) writeAtomically(output, png, !existing, () => {
 			if (!existing) return
-			const current = readSmallFile(output, MAX_PNG_BYTES)
-			if (!current || digest(current) !== previous) throw new Error('Avatar changed during generation')
+			const stat = statIfPresent(output)
+			const current = stat && readSmallFile(output, MAX_PNG_BYTES)
+			if (!stat || !sameFile(stat, existing) || !current || digest(current) !== previous) throw new Error('Avatar changed during generation')
 		})
+		if (pending) writeAtomically(ledgerFile, JSON.stringify(next))
 		return state('generated')
 	} catch {
 		return state('invalid')

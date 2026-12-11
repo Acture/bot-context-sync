@@ -1,11 +1,12 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createHash } from 'node:crypto'
 import { deflateSync } from 'node:zlib'
 import { assert, test } from 'orca/testing'
 import { composeAvatar } from './avatar-composite.ts'
 import { decodePng, encodePng } from './avatar-png.ts'
-import { syncBotAvatar, syncHostLogo } from './avatar-files.ts'
+import { AVATAR_STATE_FILE, syncBotAvatar, syncHostLogo } from './avatar-files.ts'
 import { pushScopeDecision } from './git-sync.ts'
 import { parseFleet } from './fleet.ts'
 import { inspectBotLinks, mountBotLinks } from './links.ts'
@@ -106,6 +107,52 @@ test('mounts consume the registry after role links, and a role change refreshes 
 		assert.deepEqual([...fs.readFileSync(path.join(repoDir, 'bots', 'orbit', 'avatar.png'))], [...logo])
 		fs.unlinkSync(path.join(orcaRoot, '.host', 'logo.png'))
 		assert.equal(mountBotLinks({ ...opts, logoPath: undefined }).mounted[0].avatar?.status, 'generated')
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('avatar write recovery does not reclaim a manually restored older PNG', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avatar-recovery-demo-'))
+	try {
+		const repoDir = path.join(root, 'clone')
+		const botDir = path.join(root, 'bot')
+		const roleDir = path.join(repoDir, 'bots', 'demo')
+		fs.mkdirSync(roleDir, { recursive: true })
+		fs.mkdirSync(botDir)
+		const art = path.join(roleDir, 'avatar.png')
+		const output = path.join(botDir, 'avatar.png')
+		const ledger = path.join(botDir, AVATAR_STATE_FILE)
+		const sync = () => syncBotAvatar({ botDir, repoDir, role: 'demo', sharedLinked: true }, { kind: 'missing' }, true)
+		fs.writeFileSync(art, base)
+		assert.equal(sync().status, 'generated')
+		const previous = fs.readFileSync(output)
+		const old = fs.statSync(output)
+		fs.writeFileSync(art, logo)
+		assert.equal(sync().status, 'generated')
+		const next = fs.readFileSync(ledger, 'utf8')
+		assert.notDeepEqual(fs.readFileSync(output), previous)
+		fs.writeFileSync(output, previous)
+		assert.equal(sync().status, 'existing')
+		assert.deepEqual(fs.readFileSync(output), previous)
+
+		const pendingWrite = (stat: fs.Stats) => fs.writeFileSync(ledger, JSON.stringify({
+			...JSON.parse(next),
+			pending: { digest: createHash('sha256').update(previous).digest('hex'), dev: stat.dev, ino: stat.ino }
+		}))
+		pendingWrite(old)
+		assert.equal(sync().status, 'existing')
+		assert.deepEqual(fs.readFileSync(output), previous)
+
+		// The actual output that preceded an interrupted replacement remains recoverable.
+		fs.unlinkSync(output)
+		fs.writeFileSync(art, base)
+		assert.equal(sync().status, 'generated')
+		pendingWrite(fs.statSync(output))
+		fs.writeFileSync(art, logo)
+		assert.equal(sync().status, 'generated')
+		assert.equal(fs.readFileSync(ledger, 'utf8').includes('"pending"'), false)
+		assert.notDeepEqual(fs.readFileSync(output), previous)
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
