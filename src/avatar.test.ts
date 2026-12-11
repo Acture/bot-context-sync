@@ -112,7 +112,7 @@ test('mounts consume the registry after role links, and a role change refreshes 
 	}
 })
 
-test('avatar write recovery does not reclaim a manually restored older PNG', () => {
+test('avatar write recovery does not reclaim a manually restored older PNG', async () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'avatar-recovery-demo-'))
 	try {
 		const repoDir = path.join(root, 'clone')
@@ -138,13 +138,27 @@ test('avatar write recovery does not reclaim a manually restored older PNG', () 
 
 		const pendingWrite = (stat: fs.Stats) => fs.writeFileSync(ledger, JSON.stringify({
 			...JSON.parse(next),
-			pending: { digest: createHash('sha256').update(previous).digest('hex'), dev: stat.dev, ino: stat.ino }
+			pending: { digest: createHash('sha256').update(previous).digest('hex'), dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs, mtimeMs: stat.mtimeMs }
 		}))
 		pendingWrite(old)
 		assert.equal(sync().status, 'existing')
 		assert.deepEqual(fs.readFileSync(output), previous)
 
 		// The actual output that preceded an interrupted replacement remains recoverable.
+		fs.unlinkSync(output)
+		fs.writeFileSync(art, base)
+		assert.equal(sync().status, 'generated')
+		const beforeEdit = fs.statSync(output)
+		pendingWrite(beforeEdit)
+		fs.writeFileSync(art, logo)
+		await new Promise((resolve) => setTimeout(resolve, 32))
+		fs.writeFileSync(output, logo)
+		fs.writeFileSync(output, previous)
+		fs.utimesSync(output, beforeEdit.mtimeMs / 1000, beforeEdit.mtimeMs / 1000)
+		assert.equal(fs.statSync(output).ino, beforeEdit.ino)
+		assert.equal(sync().status, 'existing')
+		assert.deepEqual(fs.readFileSync(output), previous)
+
 		fs.unlinkSync(output)
 		fs.writeFileSync(art, base)
 		assert.equal(sync().status, 'generated')

@@ -62,25 +62,25 @@ function profileRootForBot(dir) {
 	return (process.platform === 'win32' ? parent.toLowerCase() : parent) === 'bots' ? path.resolve(dir, '..', '..') : null
 }
 
+function readProfileIdentityLink(file, profile, names) {
+	if (!profile) return null
+	try {
+		const raw = fs.readlinkSync(file).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+		const target = path.resolve(path.dirname(file), raw)
+		const root = fs.realpathSync.native(profile)
+		const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
+		return names.map((name) => path.join(root, name)).find((candidate) => !path.relative(candidate, normalized)) ?? null
+	} catch {
+		return null
+	}
+}
+
 function readLocalHostIdentity(dir) {
 	const hidden = path.join(dir, '.host')
 	const identity = path.join(hidden, 'identity.md')
 	const legacy = path.join(dir, 'HOST.md')
-	let actual = hidden
 	const profile = profileRootForBot(dir)
-	if (profile) {
-		try {
-			const raw = fs.readlinkSync(hidden).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
-			const target = path.resolve(dir, raw)
-			const botRoot = fs.realpathSync.native(profile)
-			const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
-			if (!path.relative(path.join(botRoot, '.host'), normalized)) {
-				actual = path.join(botRoot, '.host')
-			}
-		} catch {
-			// Not a recognized link.
-		}
-	}
+	const actual = readProfileIdentityLink(hidden, profile, ['.host']) ?? hidden
 	let fallback = null
 	for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
 		try {
@@ -89,9 +89,15 @@ function readLocalHostIdentity(dir) {
 				const parent = fs.realpathSync.native(path.dirname(actual))
 				if (!stat.isDirectory() || stat.dev !== fs.statSync(parent).dev || path.relative(path.join(parent, '.host'), fs.realpathSync.native(actual))) continue
 			}
-			const stat = fs.lstatSync(file)
-			if (!stat.isFile() && !((file === hidden && actual !== hidden && fs.lstatSync(actual).isFile() || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
-			const text = fs.readFileSync(file, 'utf8')
+			let source = file === hidden ? actual : file
+			if (file === legacy && fs.lstatSync(legacy).isSymbolicLink()) {
+				source = readProfileIdentityLink(legacy, profile, ['HOST.md', '.host'])
+				if (!source) continue
+			}
+			if (!fs.lstatSync(source).isFile()) continue
+			const parent = fs.realpathSync.native(path.dirname(source))
+			if (path.relative(path.join(parent, path.basename(source)), fs.realpathSync.native(source))) continue
+			const text = fs.readFileSync(source, 'utf8')
 			const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
 				.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
 			if (hostTag) return { path: file, text, hostTag }

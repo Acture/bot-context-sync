@@ -288,9 +288,16 @@ function readLocalHostIdentity(dir: string, requireTag: boolean): { path: string
 	for (const file of [path.join(hidden, IDENTITY_FILE), hidden, path.join(path.dirname(actual), HOST_MIGRATION), legacy]) {
 		try {
 			if (file === path.join(hidden, IDENTITY_FILE) && !isDirectDirectory(actual)) continue
-			const stat = fs.lstatSync(file)
-			if (!stat.isFile() && !((file === hidden && knownLink && fs.lstatSync(actual).isFile() || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
-			const text = fs.readFileSync(file, 'utf8')
+			let source = file === hidden && knownLink ? actual : file
+			if (file === legacy && root && fs.lstatSync(legacy).isSymbolicLink()) {
+				const target = [root, path.join(path.dirname(root), LEGACY_HOST_FILE)].find((candidate) => isLinkPointingTo(legacy, candidate))
+				if (!target) continue
+				source = target
+			}
+			if (!fs.lstatSync(source).isFile()) continue
+			const parent = fs.realpathSync.native(path.dirname(source))
+			if (path.relative(path.join(parent, path.basename(source)), fs.realpathSync.native(source))) continue
+			const text = fs.readFileSync(source, 'utf8')
 			if (!(requireTag || file !== hidden && file !== legacy) || parseHostTagFromText(text)) return { path: file, text }
 		} catch {
 			// Try the compatible layout when a file is missing or unreadable.

@@ -69,6 +69,7 @@ declare module 'node:fs' {
 	}
 	export type Stats = {
 		readonly mtimeMs: number
+		readonly ctimeMs: number
 		readonly size: number
 		readonly dev: number
 		readonly ino: number
@@ -81,6 +82,7 @@ declare module 'node:fs' {
 	export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number
 	export function closeSync(fd: number): void
 	export function chmodSync(p: string, mode: number): void
+	export function utimesSync(p: string, atime: number, mtime: number): void
 	export namespace symlink {
 		export type Type = 'dir' | 'file' | 'junction'
 	}

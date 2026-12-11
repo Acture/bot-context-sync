@@ -273,6 +273,33 @@ function callGetHostIdentity(cwd: string, home: string): Promise<{ hostTag: stri
 	})
 }
 
+test('legacy identity readers only follow recognized old file links', async () => {
+	if (process.platform === 'win32') return // The old file symlinks were POSIX-only.
+	const { root, orcaRoot, bot } = setup('host-legacy-link-demo-')
+	try {
+		const dir = bot('bot', 'Alpha')
+		const legacy = path.join(dir, 'HOST.md')
+		const unrelated = path.join(root, 'example-note.md')
+		const known = path.join(orcaRoot, 'HOST.md')
+		const note = 'Legacy example text.\n'
+		fs.writeFileSync(unrelated, note)
+		fs.symlinkSync(unrelated, legacy, 'file')
+		const missing = await callGetHostIdentity(dir, root)
+		assert.equal(missing.hostIdentity, null)
+		assert.equal(readHostIdentity(dir), null)
+
+		fs.unlinkSync(legacy)
+		fs.writeFileSync(known, note)
+		fs.symlinkSync(known, legacy, 'file')
+		const recognized = await callGetHostIdentity(dir, root)
+		assert.equal(recognized.hostIdentity, note)
+		assert.equal(recognized.hostTag, missing.hostTag)
+		assert.equal(readHostIdentity(dir)?.text, note)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('MCP get_host_identity reads .host before HOST.md', async () => {
 	const { root, orcaRoot, bot } = setup('bot-host-mcp-')
 	try {

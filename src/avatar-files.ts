@@ -79,9 +79,13 @@ export function syncHostLogo(hostDir: string, repoDir: string, source: unknown, 
 	}
 }
 
-type PendingAvatar = { digest: string; dev: number; ino: number }
+type AvatarFileStamp = Pick<fs.Stats, 'dev' | 'ino' | 'ctimeMs' | 'mtimeMs'>
+type PendingAvatar = AvatarFileStamp & { digest: string }
 type Ledger = { input: string; output: string; pending?: PendingAvatar }
 const isDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+const isTimestamp = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0
+const unchangedFile = (a: AvatarFileStamp, b: AvatarFileStamp): boolean =>
+	sameFile(a, b) && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs
 
 function readLedger(file: string): Ledger | null {
 	const bytes = readSmallFile(file, 1024)
@@ -92,8 +96,9 @@ function readLedger(file: string): Ledger | null {
 	}
 	const pending = 'pending' in raw ? raw.pending : null
 	const recovery = pending && typeof pending === 'object' && 'digest' in pending && isDigest(pending.digest) &&
-		'dev' in pending && typeof pending.dev === 'number' && 'ino' in pending && typeof pending.ino === 'number' && pending.ino > 0
-		? { digest: pending.digest, dev: pending.dev, ino: pending.ino } : undefined
+		'dev' in pending && typeof pending.dev === 'number' && 'ino' in pending && typeof pending.ino === 'number' && pending.ino > 0 &&
+		'ctimeMs' in pending && isTimestamp(pending.ctimeMs) && 'mtimeMs' in pending && isTimestamp(pending.mtimeMs)
+		? { digest: pending.digest, dev: pending.dev, ino: pending.ino, ctimeMs: pending.ctimeMs, mtimeMs: pending.mtimeMs } : undefined
 	return { input: raw.input, output: raw.output, pending: recovery }
 }
 
@@ -117,7 +122,7 @@ export function syncBotAvatar(bot: { botDir: string; repoDir: string; role: stri
 				if (!current) return state('existing')
 				previous = digest(current)
 				const pending = ledger.pending
-				if (previous !== ledger.output && !(pending?.digest === previous && sameFile(existing, pending))) return state('existing')
+				if (previous !== ledger.output && !(pending?.digest === previous && unchangedFile(existing, pending))) return state('existing')
 			}
 		} catch {
 			return state(existing ? 'existing' : 'invalid')
@@ -136,15 +141,16 @@ export function syncBotAvatar(bot: { botDir: string; repoDir: string; role: stri
 		const png = encodePng(composeAvatar(base, logo.kind === 'ready' ? logo.image : undefined))
 		const next: Ledger = { input, output: digest(png) }
 		const replacing = previous !== next.output
-		// Recovery requires the exact file that was present before an interrupted replacement.
-		const pending = replacing && existing && previous && existing.ino > 0
-			? { digest: previous, dev: existing.dev, ino: existing.ino } : undefined
+		// Recovery requires the old bytes and unchanged file metadata.
+		const pending = replacing && existing && previous && existing.ino > 0 &&
+			isTimestamp(existing.ctimeMs) && isTimestamp(existing.mtimeMs)
+			? { digest: previous, dev: existing.dev, ino: existing.ino, ctimeMs: existing.ctimeMs, mtimeMs: existing.mtimeMs } : undefined
 		writeAtomically(ledgerFile, JSON.stringify({ ...next, pending }), !ledger)
 		if (replacing) writeAtomically(output, png, !existing, () => {
 			if (!existing) return
 			const stat = statIfPresent(output)
 			const current = stat && readSmallFile(output, MAX_PNG_BYTES)
-			if (!stat || !sameFile(stat, existing) || !current || digest(current) !== previous) throw new Error('Avatar changed during generation')
+			if (!stat || !unchangedFile(stat, existing) || !current || digest(current) !== previous) throw new Error('Avatar changed during generation')
 		})
 		if (pending) writeAtomically(ledgerFile, JSON.stringify(next))
 		return state('generated')

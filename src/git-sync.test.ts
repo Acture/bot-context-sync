@@ -576,6 +576,25 @@ test('outbound commits validate stored avatar bytes and mode rather than the wor
 	}
 })
 
+test('outgoing artwork validation rejects a gitlink with submodule display ignored', async () => {
+	const f = await setupBareAndClones()
+	try {
+		const asset = 'bots/alpha/avatar.png'
+		const local = ['-C', f.hostADir]
+		await git([...local, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--', f.bare, asset])
+		await git([...local, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Add local submodule fixture'])
+		assert.match(await git([...local, 'ls-tree', 'HEAD', '--', asset]), /^160000 commit /)
+		await git([...local, 'config', 'diff.ignoreSubmodules', 'all'])
+		const before = await remoteFiles(f.bare)
+		const result = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(result.outcome, 'blocked', result.message)
+		assert.match(result.message, /mode.*bots\/alpha\/avatar\.png/i)
+		assert.deepEqual(await remoteFiles(f.bare), before)
+	} finally {
+		removeGitFixture(f.root)
+	}
+})
+
 test('conflict recovery keeps local changes under non-ASCII role folders', async () => {
 	const f = await setupBareAndClones({ files: { 'bots/助手/log/shared.md': '# Log\nline1\n' } })
 	try {
