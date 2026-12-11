@@ -127,6 +127,28 @@ test('get_active_leader validates the current launch context and projects only t
 			write({ ...leader, slack: invalid })
 			assert.equal((await call()).status, 'uncertain')
 		}
+		// A reachable primary can have any heartbeat observation while the worker waits for enable confirmation.
+		for (const heartbeat of ['missing', 'expired', 'invalid', 'future', 'unknown', 'fresh']) {
+			const slack = { managed: 1, enabled: heartbeat === 'fresh' ? 0 : 1, rejected: {} }
+			const standby = { role: 'standby', desiredRole: 'standby', activeLeader: null,
+				peers: [{ hostTag: 'laptop', direct: 'reachable', heartbeat }], slack }
+			write(standby)
+			const bytes = fs.readFileSync(file, 'utf8')
+			const observed = await call()
+			assert.equal(observed.status, 'observed', heartbeat)
+			assert.equal(observed.role, 'standby', heartbeat)
+			assert.equal(observed.activeLeader, null, heartbeat)
+			assert.deepEqual(observed.slack, slack)
+			assert.equal(fs.readFileSync(file, 'utf8'), bytes)
+			// These observations still cannot claim an active leader or bypass launch identity or freshness.
+			for (const invalid of [{ activeLeader: 'desktop' }, { activeLeader: 'laptop' },
+				{ configurationId: 'b'.repeat(64) }, { checkedAt: Date.now() - 100_000 }]) {
+				write({ ...standby, ...invalid })
+				const untrusted = await call()
+				assert.equal(untrusted.status, 'uncertain', heartbeat)
+				assert.equal(untrusted.activeLeader, null)
+			}
+		}
 		assert.deepEqual(fs.readdirSync(root).sort(), ['.host', 'state.json'])
 	} finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

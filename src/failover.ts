@@ -37,7 +37,7 @@ export type FailoverState = {
 	peers: PeerObservation[]
 	onlineCandidates: string[]
 	automationStatus: 'unmanaged' | 'pending' | 'applied' | 'error'
-	/** Counts for pure Slack message tasks. Absent on snapshots written before this field existed. */
+	/** Counts from a completed reconciliation. Absent when unknown or in older snapshots. */
 	slack?: SlackSummary
 	errors: string[]
 }
@@ -150,7 +150,7 @@ export const failoverConfigurationId = (cfg: FailoverConfig): string => createHa
 export function initialFailover(cfg: ElectionConfig): FailoverState {
 	const role = cfg.failoverEnabled && !excludedHost(cfg) ? 'standby' : 'disabled'
 	return { schemaVersion: 1, configurationId: failoverConfigurationId(cfg), lifecycle: 'running', desiredRole: role, activeLeader: null, hostTag: cfg.hostTag, priorityOrder: cfg.priorityOrder, role, enabled: cfg.failoverEnabled && !excludedHost(cfg),
-		checkedAt: null, staleAfterMs: Math.max(60_000, cfg.peerProbeIntervalSeconds * 3000), consecutiveFailures: 0, peers: [], onlineCandidates: [], automationStatus: 'unmanaged', slack: emptySlackSummary(), errors: [] }
+		checkedAt: null, staleAfterMs: Math.max(60_000, cfg.peerProbeIntervalSeconds * 3000), consecutiveFailures: 0, peers: [], onlineCandidates: [], automationStatus: 'unmanaged', errors: [] }
 }
 
 export type FailoverDeps = {
@@ -194,6 +194,7 @@ export function createFailoverController(deps: FailoverDeps) {
 		if (!state) return
 		state.activeLeader = null
 		state.automationStatus = 'error'
+		delete state.slack
 		if (!state.errors.includes(message)) state.errors.push(message)
 		emit()
 	}
@@ -297,7 +298,7 @@ export function createFailoverController(deps: FailoverDeps) {
 		const prefixes = automationPrefixes(prefix)
 		if (!allowed() || !prefixes.length) return false
 		const summary = emptySlackSummary()
-		if (state) state.slack = summary
+		if (state) delete state.slack
 		try {
 			const bots = localBotIds(await attempt('bots:list', () => deps.cli(['bot', 'list'])))
 			if (!active()) return false
@@ -331,7 +332,9 @@ export function createFailoverController(deps: FailoverDeps) {
 				} else await forget(row.id)
 				summary.managed++; if (enabled) summary.enabled++
 			}
-			return active()
+			if (!active()) return false
+			if (state) state.slack = summary
+			return true
 		} catch (error) {
 			if (error instanceof RecoveryPause) failed(RECOVERY_PAUSE)
 			recovery = true
@@ -362,7 +365,8 @@ export function createFailoverController(deps: FailoverDeps) {
 		if (!cfg.failoverEnabled) { state.automationStatus = 'unmanaged'; state.errors = []; emit(); return }
 		// Non-leaders debounce. A host that still holds the tasks keeps evaluating, so a missing confirmation cannot expire into a disable.
 		if (!awaitingEnableConfirmation && !isLeader(state.role) && state.checkedAt !== null && deps.now() >= state.checkedAt && deps.now() - state.checkedAt < cfg.peerProbeIntervalSeconds * 1000) return
-		const next: FailoverState = { ...state, activeLeader: null, checkedAt: deps.now(), errors: [...cfg.failoverErrors], peers: [], onlineCandidates: [], slack: emptySlackSummary() }
+		const next: FailoverState = { ...state, activeLeader: null, checkedAt: deps.now(), errors: [...cfg.failoverErrors], peers: [], onlineCandidates: [] }
+		delete next.slack
 		const position = cfg.priorityOrder.indexOf(cfg.hostTag)
 		const higher = cfg.priorityOrder.slice(0, Math.max(0, position)).filter((h) => h !== 'ant')
 		let holdAutomations = false
@@ -468,7 +472,7 @@ export function createFailoverController(deps: FailoverDeps) {
 			if (!paused) next.errors.push('Controlled automation update failed; check local CLI (bounded retry)')
 			// A pause already retained the ledger. Cleanup stays for the next tick so this one does not write.
 			if (!paused && isLeader(next.role)) { recovery = true; await cleanup() }
-			if (next.slack) next.slack = { ...next.slack, managed: 0, enabled: 0 }
+			delete next.slack
 		}
 		if (!active()) return
 		next.activeLeader = ok && isLeader(next.role) ? cfg.hostTag : null
@@ -489,6 +493,7 @@ export function createFailoverController(deps: FailoverDeps) {
 		generation++
 		if (state) {
 			state = { ...state, enabled: false, lifecycle: 'stopped', role: 'disabled', desiredRole: 'disabled', activeLeader: null, checkedAt: null, onlineCandidates: [], automationStatus: 'pending' }
+			delete state.slack
 			emit()
 		}
 		const finish = settled = (async () => {

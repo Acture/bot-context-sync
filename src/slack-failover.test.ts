@@ -23,6 +23,79 @@ async function waitFor(ready: () => boolean) {
 	assert.equal(ready(), true)
 }
 
+test('partial standby withdrawal keeps counts unknown until all edits are confirmed', async () => {
+	let now = T0
+	let reachable = false
+	let failDisable = true
+	const rows = [task('task-a'), task('task-b'), task('daily', { rrule: 'FREQ=DAILY', dtstart: T0, on: undefined, enabled: true })]
+	const controller = createFailoverController({
+		now: () => now, onState: (state) => { if (state.automationStatus === 'pending' || state.automationStatus === 'error') assert.equal(state.slack, undefined) },
+		loadLedger: async () => null, saveLedger: async () => {}, probe: async () => reachable, publishHeartbeat: async () => {},
+		readHeartbeats: async () => ({ laptop: reachable ? { hostTag: 'laptop', timestamp: now } : null }),
+		cli: async (args) => {
+			if (args[0] === 'bot') return BOTS
+			if (args[1] === 'list') return roster(rows)
+			if (args[2] === 'task-b' && args[3] === '--disabled' && failDisable) throw new Error('fixture disable failed')
+			const row = rows.find((item) => item.id === args[2])!
+			row.enabled = args[3] === '--enabled'
+			return {}
+		}
+	})
+	controller.configure(config({ hostTag: 'desktop', priorityOrder: 'laptop,desktop', failoverThreshold: 1,
+		peerHostMap: '{"laptop":{"hostname":"laptop.example"}}' }))
+	try {
+		assert.equal(controller.state()!.slack, undefined)
+		await controller.tick()
+		assert.equal(rows[0].enabled && rows[1].enabled, true)
+		assert.deepEqual(controller.state()!.slack, { managed: 2, enabled: 2, rejected: { 'unknown-trigger': 1 } })
+		reachable = true
+		now += INTERVAL
+		await controller.tick()
+		assert.equal(rows[0].enabled, false)
+		assert.equal(rows[1].enabled, true)
+		assert.equal(controller.state()!.automationStatus, 'error')
+		assert.equal(controller.state()!.activeLeader, null)
+		assert.equal(controller.state()!.slack, undefined)
+		now += INTERVAL
+		await controller.tick()
+		assert.equal(controller.state()!.slack, undefined)
+		failDisable = false
+		now += INTERVAL
+		await controller.tick()
+		assert.equal(controller.state()!.automationStatus, 'applied')
+		assert.deepEqual(controller.state()!.slack, { managed: 2, enabled: 0, rejected: { 'unknown-trigger': 1 } })
+		assert.equal(rows[1].enabled, false)
+		assert.equal(rows[2].enabled, true)
+	} finally { await controller.dispose() }
+	assert.equal(controller.state()!.slack, undefined)
+})
+
+test('unavailable task counts stay unknown while an observed empty selection reports zero', async () => {
+	for (const unavailable of ['bots', 'tasks', 'none'] as const) {
+		const controller = createFailoverController({
+			now: () => T0, onState: () => {}, loadLedger: async () => null, saveLedger: async () => {},
+			probe: async () => false, readHeartbeats: async () => ({}), publishHeartbeat: async () => {},
+			cli: async (args) => {
+				if (args[0] === 'bot') { if (unavailable === 'bots') throw new Error('fixture bot list failed'); return BOTS }
+				assert.equal(args[1], 'list')
+				if (unavailable === 'tasks') throw new Error('fixture task list failed')
+				return roster([])
+			}
+		})
+		controller.configure(config({ hostTag: 'desktop', priorityOrder: 'desktop' }))
+		try {
+			await controller.tick()
+			if (unavailable === 'none') {
+				assert.equal(controller.state()!.automationStatus, 'applied')
+				assert.deepEqual(controller.state()!.slack, { managed: 0, enabled: 0, rejected: {} })
+			} else {
+				assert.equal(controller.state()!.automationStatus, 'error')
+				assert.equal(controller.state()!.slack, undefined)
+			}
+		} finally { await controller.dispose() }
+	}
+})
+
 function failbackScenario() {
 	const observation = { now: T0, reachable: false, addressKnown: true, readError: false, publishError: false, heartbeat: null as unknown }
 	const rows: Record<string, unknown>[] = [task('inbox'),

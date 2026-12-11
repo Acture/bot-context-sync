@@ -121,7 +121,7 @@ function getActiveLeader() {
 		const leading = ['leader', 'failover-leader'].includes(raw.role)
 		if (raw.role === 'leader' && higher.length || raw.role === 'failover-leader' && (!higher.length || peers.some((p) => p.direct !== 'unreachable' || !['expired', 'missing'].includes(p.heartbeat))) ||
 			leading && (!online.includes(hostTag) || online[0] !== hostTag) ||
-			raw.role === 'standby' && peers.some((p) => p.heartbeat !== 'unknown') ||
+			raw.role === 'standby' && !peers.some((p) => p.direct === 'reachable') && peers.some((p) => p.heartbeat !== 'unknown') ||
 			raw.role === 'partition-standby' && peers.some((p) => p.direct === 'reachable') ||
 			raw.role !== raw.desiredRole && !(raw.role === 'partition-standby' && ['leader', 'failover-leader'].includes(raw.desiredRole)) ||
 			!['unmanaged', 'pending', 'applied', 'error'].includes(raw.automationStatus) ||
