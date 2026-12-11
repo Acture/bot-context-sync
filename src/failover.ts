@@ -376,6 +376,9 @@ export function createFailoverController(deps: FailoverDeps) {
 			next.role = 'leader'
 			next.consecutiveFailures = 0
 		} else {
+			// Only an established failback wait survives later observation failures.
+			// Startup and pre-failback partition suppression keep their existing behavior.
+			holdAutomations = awaitingEnableConfirmation
 			let addresses = { ...cfg.peerHostMap }
 			if (higher.some((h) => !addresses[h])) {
 				try { addresses = { ...pairedAddresses(await deps.cli(['environment', 'list']), higher), ...addresses } }
@@ -413,8 +416,10 @@ export function createFailoverController(deps: FailoverDeps) {
 						const values = await deps.readHeartbeats(higher, active)
 						if (!active()) return
 						for (const peer of next.peers) peer.heartbeat = heartbeatStatus(values[peer.hostTag], peer.hostTag, deps.now(), cfg.publicHeartbeatTtlSeconds)
-						if (next.peers.some((p) => p.heartbeat === 'fresh')) next.role = 'partition-standby'
-						else if (next.peers.every((p) => ['expired', 'missing'].includes(p.heartbeat))) next.role = 'failover-leader'
+						if (next.peers.some((p) => p.heartbeat === 'fresh')) {
+							next.role = 'partition-standby'
+							holdAutomations = false
+						} else if (next.peers.every((p) => ['expired', 'missing'].includes(p.heartbeat))) next.role = 'failover-leader'
 						else { next.role = 'partition-standby'; next.errors.push('Invalid or future public heartbeat; promotion suppressed') }
 					} catch { next.role = 'partition-standby'; next.errors.push('Fresh Git heartbeat check failed; promotion suppressed') }
 				}
@@ -433,6 +438,8 @@ export function createFailoverController(deps: FailoverDeps) {
 			catch {
 				if (!active()) return
 				next.role = 'partition-standby'
+				// A failed publication still withdraws this host, including during failback.
+				holdAutomations = false
 				next.errors.push('Public heartbeat publication failed; promotion suppressed')
 			}
 		}

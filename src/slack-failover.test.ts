@@ -23,6 +23,148 @@ async function waitFor(ready: () => boolean) {
 	assert.equal(ready(), true)
 }
 
+function failbackScenario() {
+	const observation = { now: T0, reachable: false, addressKnown: true, readError: false, publishError: false, heartbeat: null as unknown }
+	const rows: Record<string, unknown>[] = [task('inbox'),
+		task('daily', { rrule: 'FREQ=DAILY', dtstart: T0, on: undefined, enabled: true }),
+		task('github', { on: [{ source: 'github', event: 'comment' }], enabled: true })]
+	const edits: string[] = []
+	let ledger: AutomationLedger = { version: 1, entries: [] }
+	let saves = 0
+	let reads = 0
+	const cfg = config({ hostTag: 'desktop', priorityOrder: 'laptop,desktop' })
+	const controller = createFailoverController({
+		cli: async (args) => {
+			if (args[0] === 'environment') return { environments: observation.addressKnown ? [{ name: 'laptop', endpoints: [{ endpoint: 'http://laptop.example:6768' }] }] : [] }
+			if (args[0] === 'bot') return BOTS
+			if (args[1] === 'list') return roster(rows)
+			edits.push(`${args[2]}:${args[3]}`)
+			rows.forEach((row, index) => { if (row.id === args[2]) rows[index] = { ...row, enabled: args[3] === '--enabled' } })
+			return {}
+		},
+		probe: async () => observation.reachable,
+		readHeartbeats: async () => { reads++; if (observation.readError) throw new Error('fixture heartbeat read failed'); return { laptop: observation.heartbeat } },
+		publishHeartbeat: async () => { if (observation.publishError) throw new Error('fixture publication failed') },
+		now: () => observation.now, onState: () => {}, loadLedger: async () => ledger,
+		saveLedger: async (next) => { saves++; ledger = JSON.parse(JSON.stringify(next)) as AutomationLedger }
+	})
+	controller.configure(cfg)
+	const tick = async () => { observation.now += INTERVAL; await controller.tick() }
+	const takeover = async () => { for (let i = 0; i < 3; i++) await tick(); assert.equal(rows[0].enabled, true) }
+	const beginWait = async () => {
+		await takeover()
+		observation.reachable = true
+		await tick()
+		assert.equal(controller.state()!.role, 'standby')
+		assert.equal(rows[0].enabled, true)
+	}
+	return { observation, rows, edits, cfg, controller, tick, takeover, beginWait, ledger: () => ledger, saves: () => saves, reads: () => reads }
+}
+
+test('an established failback wait survives probe and heartbeat uncertainty until fresh confirmation', async () => {
+	for (const failure of ['unreachable', 'unknown', 'heartbeat-read'] as const) {
+		const h = failbackScenario()
+		try {
+			await h.beginWait()
+			const readsBefore = h.reads()
+			h.observation.reachable = false
+			h.observation.addressKnown = failure !== 'unknown'
+			h.observation.readError = failure === 'heartbeat-read'
+			for (let i = 0; i < 5; i++) {
+				await h.tick()
+				assert.equal(h.rows[0].enabled, true, failure)
+				assert.deepEqual(h.edits, ['inbox:--enabled'], failure)
+			}
+			if (failure === 'heartbeat-read') assert.ok(h.reads() > readsBefore)
+			h.observation.addressKnown = true
+			h.observation.reachable = true
+			h.observation.readError = false
+			h.observation.heartbeat = { hostTag: 'laptop', timestamp: h.observation.now }
+			await h.tick()
+			assert.equal(h.rows[0].enabled, false, failure)
+			assert.deepEqual(h.edits, ['inbox:--enabled', 'inbox:--disabled'], failure)
+			// A settled wait must not re-enable the task on the next inconclusive probe.
+			h.observation.reachable = false
+			h.observation.heartbeat = null
+			await h.tick()
+			assert.equal(h.rows[0].enabled, false, failure)
+			assert.equal(h.rows[1].enabled, true)
+			assert.equal(h.rows[2].enabled, true)
+		} finally { await h.controller.dispose() }
+	}
+})
+
+test('startup and pre-failback partitions still suppress or withdraw takeover on uncertainty', async () => {
+	for (const failure of ['unknown', 'heartbeat-read'] as const) {
+		const h = failbackScenario()
+		try {
+			h.observation.addressKnown = failure !== 'unknown'
+			h.observation.readError = failure === 'heartbeat-read'
+			for (let i = 0; i < 4; i++) await h.tick()
+			assert.equal(h.rows[0].enabled, false, failure)
+			assert.deepEqual(h.edits, [], failure)
+			h.observation.addressKnown = true
+			h.observation.readError = false
+			await h.takeover()
+			// No recovered reachable peer has started a failback wait.
+			h.observation.addressKnown = failure !== 'unknown'
+			h.observation.readError = failure === 'heartbeat-read'
+			await h.tick()
+			assert.equal(h.rows[0].enabled, false, failure)
+			assert.equal(h.controller.state()!.activeLeader, null)
+			assert.deepEqual(h.edits, ['inbox:--enabled', 'inbox:--disabled'], failure)
+		} finally { await h.controller.dispose() }
+	}
+})
+
+test('fresh partition evidence and existing stop fences still release an established failback wait', async () => {
+	for (const fence of ['fresh-heartbeat', 'publication', 'disable', 'dispose', 'clock', 'invalid-config'] as const) {
+		const h = failbackScenario()
+		try {
+			await h.beginWait()
+			h.observation.reachable = false
+			if (fence === 'fresh-heartbeat' || fence === 'publication') {
+				h.observation.publishError = fence === 'publication'
+				if (fence === 'fresh-heartbeat') h.observation.heartbeat = { hostTag: 'laptop', timestamp: h.observation.now }
+				for (let i = 0; i < 3; i++) await h.tick()
+			} else if (fence === 'dispose') await h.controller.dispose()
+			else {
+				if (fence === 'disable') h.controller.configure({ ...h.cfg, failoverEnabled: false })
+				if (fence === 'invalid-config') h.controller.configure({ ...h.cfg, priorityOrder: ['other'] })
+				if (fence === 'clock') h.observation.now -= 2 * INTERVAL
+				await h.tick()
+			}
+			assert.equal(h.rows[0].enabled, false, fence)
+			assert.deepEqual(h.edits, ['inbox:--enabled', 'inbox:--disabled'], fence)
+			assert.equal(h.rows[1].enabled, true)
+			assert.equal(h.rows[2].enabled, true)
+		} finally { await h.controller.dispose() }
+	}
+})
+
+test('a failback wait cannot bypass changed ownership or excluded-host recovery guards', async () => {
+	for (const fence of ['ownership', 'pull-only', 'ant'] as const) {
+		const h = failbackScenario()
+		try {
+			await h.beginWait()
+			const before = JSON.stringify(h.ledger())
+			const saves = h.saves()
+			if (fence === 'ownership') {
+				h.rows[0] = { ...h.rows[0], bot: { botId: 'bot-2' } }
+				h.rows.push(task('new'))
+			} else h.controller.configure({ ...h.cfg, ...(fence === 'pull-only' ? { pullOnly: true } : { hostTag: 'ant' }) })
+			h.observation.reachable = false
+			await h.tick()
+			await h.controller.dispose()
+			assert.deepEqual(h.edits, ['inbox:--enabled'], fence)
+			assert.equal(h.saves(), saves, fence)
+			assert.equal(JSON.stringify(h.ledger()), before, fence)
+			assert.equal(h.controller.state()!.automationStatus, 'error', fence)
+			if (fence === 'ownership') assert.equal(h.rows[3].enabled, false)
+		} finally { await h.controller.dispose() }
+	}
+})
+
 test('switchback keeps both sides enabled for one probe interval after the confirmed enable', async () => {
 	let now = T0
 	let primaryUp = true
