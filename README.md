@@ -4,7 +4,7 @@ An Orca plugin for people who run Orca bots on more than one computer. It keeps 
 
 It works on macOS, Linux and Windows.
 
-Current version: **0.0.3**. See the [release notes](RELEASE-NOTES.md) for optional Slack automation failover and its operating boundaries.
+Current version: **0.0.4**. See the [release notes](RELEASE-NOTES.md) for host identity migration and local avatar generation.
 
 ## How it works
 

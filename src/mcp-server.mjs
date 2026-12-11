@@ -42,7 +42,7 @@ function slugifyHostTag(text) {
 	return slug || 'host'
 }
 /** Keep in step with orca-plugin.json "version" (a test checks it). The stable copy has no manifest to read. */
-const SERVER_VERSION = '0.0.3'
+const SERVER_VERSION = '0.0.4'
 
 // The stable MCP copy runs standalone; keep the layout in sync with links.ts.
 function readHostIdentity() {

@@ -1,3 +1,10 @@
+# v0.0.4 — Host identity and local bot avatars
+
+- Local bots can read the device identity from `.host/identity.md` through a directory link (a junction on Windows). The plugin preserves the old device tag and identity text during migration, still reads legacy identities, and leaves hand-edited `HOST.md` files alone. Older plugin versions cannot read the new directory layout on the same device; see the README before downgrading.
+- Sync Now and Repair Links generate a local 512×512 `avatar.png` from the shared role's base PNG and an optional host badge. Invalid assets and manually replaced avatars are left alone. Only the designated shared artwork paths sync; generated bot avatars and local host files stay off the shared repository.
+- Generating the PNG does not change Orca's saved avatar selection or replace a selected mascot. Select the generated PNG manually in Orca's avatar picker.
+- Sync uses the same fallback Git committer identity for rebases and conflict recovery as it does for commits, including on Windows installations without a configured Git name and email.
+
 # v0.0.3 — Optional priority failover for Slack automations
 
 Failover is off by default. Existing context synchronization continues unchanged until explicitly enabled.
