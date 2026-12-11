@@ -6,7 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { parseRootLedgers, parseRoles } from './config.ts'
-import { encodePng } from './avatar-png.ts'
+import { encodePng, MAX_PNG_BYTES } from './avatar-png.ts'
 import {
 	buildGitEnv,
 	checkRepoHealth,
@@ -508,24 +508,68 @@ test('binary sync accepts only the two public PNG asset shapes and blocks commit
 	try {
 		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
 		const assets = ['bots/alpha/avatar.png', 'hosts/logos/host-demo.png']
-		const local = ['.host/identity.md', 'avatar.png', 'bots/alpha/random.png', 'bots/alpha/.bot-context-sync-avatar.json']
+		const local = ['.host/identity.md', 'avatar.png', 'bots/alpha/random.png', 'bots/alpha/.bot-context-sync-avatar.json', 'HOST.md']
 		for (const file of [...assets, ...local]) {
 			const dest = path.join(f.hostADir, file)
 			fs.mkdirSync(path.dirname(dest), { recursive: true })
 			fs.writeFileSync(dest, png)
 		}
 		writeFile(f.hostADir, 'hosts/logos/malformed.png', 'not a PNG')
-		await git(['-C', f.hostADir, 'add', '--', '.host/identity.md', 'avatar.png'])
-		const result = await runGitSync({ ...opts(f, f.hostADir, 'host-a'), rootLedgers: ['avatar.png'] })
+		await git(['-C', f.hostADir, 'add', '--', 'HOST.md'])
+		const result = await runGitSync({ ...opts(f, f.hostADir, 'host-a'), rootLedgers: ['avatar.png', 'HOST.md'] })
 		assert.equal(result.outcome, 'pushed', result.message)
 		assert.match(result.warnings?.join('\n') ?? '', /malformed\.png/)
 		const files = await remoteFiles(f.bare)
 		for (const file of assets) assert.ok(files.includes(file), file)
 		for (const file of [...local, 'hosts/logos/malformed.png']) assert.ok(!files.includes(file), file)
-		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'example local files'])
+		fs.unlinkSync(path.join(f.hostADir, assets[0]))
+		const deletion = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(deletion.outcome, 'pushed', deletion.message)
+		const afterDeletion = await remoteFiles(f.bare)
+		assert.deepEqual(afterDeletion, files.filter((file) => file !== assets[0]))
+		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'example local identity'])
 		const manual = await runGitSync(opts(f, f.hostADir, 'host-a'))
 		assert.equal(manual.outcome, 'blocked', manual.message)
-		assert.deepEqual(await remoteFiles(f.bare), files)
+		assert.deepEqual(await remoteFiles(f.bare), afterDeletion)
+	} finally {
+		removeGitFixture(f.root)
+	}
+})
+
+test('private legacy identity paths cannot be selected as ledgers or logs', () => {
+	assert.equal(isInPushScope('HOST.md', 'host-demo', ['HOST.md']), false)
+	assert.equal(isInPushScope('bots/lumen/log/host.MD', 'host-demo', []), false)
+})
+
+test('outbound commits validate stored avatar bytes and mode rather than the working file', async () => {
+	const f = await setupBareAndClones()
+	try {
+		const asset = 'bots/alpha/avatar.png'
+		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
+		const commit = async (message: string) => {
+			await git(['-C', f.hostADir, 'add', '--', asset])
+			await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', message])
+		}
+		const saved = await remoteFiles(f.bare)
+		writeFile(f.hostADir, asset, 'synthetic non-image')
+		await commit('invalid artwork')
+		fs.writeFileSync(path.join(f.hostADir, asset), png)
+		await commit('replace artwork')
+		const invalid = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(invalid.outcome, 'blocked', invalid.message)
+		assert.match(invalid.message, /invalid.*PNG.*bots\/alpha\/avatar\.png/i)
+		assert.deepEqual(await remoteFiles(f.bare), saved)
+		if (process.platform !== 'win32') {
+			const other = 'hosts/logos/host-demo.png'
+			fs.mkdirSync(path.join(f.hostBDir, 'hosts', 'logos'), { recursive: true })
+			fs.symlinkSync('example-reference.png', path.join(f.hostBDir, other), 'file')
+			await git(['-C', f.hostBDir, 'add', '--', other])
+			await git(['-C', f.hostBDir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'symbolic artwork'])
+			const mode = await runGitSync(opts(f, f.hostBDir, 'host-b'))
+			assert.equal(mode.outcome, 'blocked', mode.message)
+			assert.match(mode.message, /mode.*hosts\/logos\/host-demo\.png/i)
+			assert.deepEqual(await remoteFiles(f.bare), saved)
+		}
 	} finally {
 		removeGitFixture(f.root)
 	}
@@ -736,6 +780,28 @@ test('an empty shared repository works: the first device with changes creates it
 		const back = await runGitSync(opts(f, f.hostADir, 'host-a'))
 		assert.equal(back.outcome, 'pulled', back.message)
 		assert.equal(readText(path.join(f.hostADir, 'bots', 'alpha', 'log', '2026-11-30-host-b.md')), 'second\n')
+	} finally {
+		removeGitFixture(root)
+	}
+})
+
+test('first publication checks object size even when the checkout is clean', async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-asset-limit-demo-'))
+	try {
+		const bare = path.join(root, 'remote.git')
+		await git(['init', '--bare', '-b', 'main', bare])
+		const f: Fixture = { root, bare, hostADir: path.join(root, 'a'), hostBDir: path.join(root, 'b'), cfgPath: path.join(root, 'git-sync.gitconfig') }
+		assert.equal((await runGitSync(opts(f, f.hostADir, 'host-a'))).outcome, 'synced')
+		const asset = 'hosts/logos/host-demo.png'
+		const file = path.join(f.hostADir, asset)
+		fs.mkdirSync(path.dirname(file), { recursive: true })
+		fs.writeFileSync(file, new Uint8Array(MAX_PNG_BYTES + 1))
+		await git(['-C', f.hostADir, 'add', '--', asset])
+		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'oversized demo artwork'])
+		const result = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(result.outcome, 'blocked', result.message)
+		assert.match(result.message, /oversized PNG asset/)
+		assert.equal((await git(['--git-dir', bare, 'for-each-ref', 'refs/heads'])).trim(), '')
 	} finally {
 		removeGitFixture(root)
 	}

@@ -736,7 +736,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					...cfg.notes,
 					...linkState.errors,
 					...hostRes.errors,
-					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand; merge it into .host/identity.md and delete it): ${f}`),
+					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand or needed as a fallback): ${f}`),
 					...deployErrors
 				],
 				roles,

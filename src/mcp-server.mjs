@@ -45,41 +45,55 @@ function slugifyHostTag(text) {
 const SERVER_VERSION = '0.0.3'
 
 // The stable MCP copy runs standalone; keep the layout in sync with links.ts.
-function readHostIdentity(dirs = [process.cwd(), path.join(os.homedir(), '.orca')]) {
-	for (const dir of dirs) {
-		const hidden = path.join(dir, '.host')
-		const identity = path.join(hidden, 'identity.md')
-		const legacy = path.join(dir, 'HOST.md')
-		let actual = hidden
-		if (path.basename(path.dirname(dir)) === 'bots') {
-			try {
-				const raw = fs.readlinkSync(hidden).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
-				const target = path.resolve(dir, raw)
-				const botRoot = fs.realpathSync.native(path.resolve(dir, '..', '..'))
-				const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
-				if (!path.relative(path.join(botRoot, '.host'), normalized)) {
-					actual = path.join(botRoot, '.host')
-				}
-			} catch {
-				// Not a recognized link.
+function readHostIdentity() {
+	const cwd = process.cwd()
+	const home = path.join(os.homedir(), '.orca')
+	const botRoot = profileRootForBot(cwd)
+	const local = readLocalHostIdentity(cwd)
+	const authority = botRoot ? readLocalHostIdentity(botRoot) : null
+	if (authority && (!local || authority.hostTag !== local.hostTag)) return authority
+	return local ?? (cwd === home || botRoot === home ? null : readLocalHostIdentity(home))
+}
+
+function profileRootForBot(dir) {
+	const parent = path.basename(path.dirname(dir))
+	return (process.platform === 'win32' ? parent.toLowerCase() : parent) === 'bots' ? path.resolve(dir, '..', '..') : null
+}
+
+function readLocalHostIdentity(dir) {
+	const hidden = path.join(dir, '.host')
+	const identity = path.join(hidden, 'identity.md')
+	const legacy = path.join(dir, 'HOST.md')
+	let actual = hidden
+	const profile = profileRootForBot(dir)
+	if (profile) {
+		try {
+			const raw = fs.readlinkSync(hidden).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+			const target = path.resolve(dir, raw)
+			const botRoot = fs.realpathSync.native(profile)
+			const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
+			if (!path.relative(path.join(botRoot, '.host'), normalized)) {
+				actual = path.join(botRoot, '.host')
 			}
+		} catch {
+			// Not a recognized link.
 		}
-		for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
-			try {
-				if (file === identity) {
-					const stat = fs.lstatSync(actual)
-					const parent = fs.realpathSync.native(path.dirname(actual))
-					if (!stat.isDirectory() || stat.dev !== fs.statSync(parent).dev || path.relative(path.join(parent, '.host'), fs.realpathSync.native(actual))) continue
-				}
-				const stat = fs.lstatSync(file)
-				if (!stat.isFile() && !((file === hidden && actual !== hidden || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
-				const text = fs.readFileSync(file, 'utf8')
-				const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
-					.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
-				if (file === hidden || file === legacy || hostTag) return { path: file, text, hostTag }
-			} catch {
-				// Try the compatible layout when a file is missing or unreadable.
+	}
+	for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
+		try {
+			if (file === identity) {
+				const stat = fs.lstatSync(actual)
+				const parent = fs.realpathSync.native(path.dirname(actual))
+				if (!stat.isDirectory() || stat.dev !== fs.statSync(parent).dev || path.relative(path.join(parent, '.host'), fs.realpathSync.native(actual))) continue
 			}
+			const stat = fs.lstatSync(file)
+			if (!stat.isFile() && !((file === hidden && actual !== hidden && fs.lstatSync(actual).isFile() || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
+			const text = fs.readFileSync(file, 'utf8')
+			const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
+				.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
+			if (hostTag) return { path: file, text, hostTag }
+		} catch {
+			// Try the compatible layout when a file is missing or unreadable.
 		}
 	}
 	return null

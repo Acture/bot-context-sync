@@ -111,6 +111,7 @@ declare module 'node:child_process' {
 		env?: NodeJS.ProcessEnv
 		timeout?: number
 		maxBuffer?: number
+		encoding?: 'latin1' | 'utf8'
 		windowsHide?: boolean
 		/** Run through the platform shell (tests check how a shell reads a command line). */
 		shell?: boolean | string

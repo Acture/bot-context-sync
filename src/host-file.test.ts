@@ -145,6 +145,59 @@ test('mount writes .host and removes only plugin-created legacy HOST.md files', 
 	}
 })
 
+test('a stale generated bot identity keeps its bytes but cannot select a different host', async () => {
+	const { root, orcaRoot, repoDir, bot } = setup('host-authority-demo-')
+	try {
+		const dir = bot('bot-demo', 'Alpha assistant')
+		const old = buildHostFileText('host-previous', 'Example previous device')
+		const legacy = path.join(dir, 'HOST.md')
+		fs.writeFileSync(path.join(dir, '.host'), old)
+		fs.writeFileSync(legacy, buildHostFileText('host-demo'))
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo' }
+		assert.deepEqual(ensureHostFiles(opts).errors, [])
+		assert.deepEqual(ensureHostFiles(opts).written, [])
+		assert.equal(fs.readFileSync(path.join(dir, '.host', 'identity.md'), 'utf8'), old)
+		assert.ok(fs.existsSync(legacy))
+		assert.equal(findHostFile(dir), path.join(orcaRoot, '.host', 'identity.md'))
+		assert.equal(parseHostTagFromText(readHostIdentity(dir, true)?.text ?? ''), 'host-demo')
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		const state = inspectBotLinks(opts)
+		assert.equal(state.mounts[0]?.hostFileOk, false)
+		assert.match(state.errors.join('\n'), /host-previous.*host-demo/)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('a tagless note does not displace or delete the only usable legacy identity', async () => {
+	const { root, orcaRoot, repoDir, bot } = setup('host-note-demo-')
+	try {
+		const dir = bot('bot-demo', 'Alpha assistant')
+		const note = path.join(dir, '.host')
+		const legacy = path.join(dir, 'HOST.md')
+		fs.writeFileSync(note, 'example note')
+		fs.writeFileSync(legacy, buildHostFileText('host-demo', 'Legacy example'))
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo' }
+		ensureHostFiles(opts)
+		assert.equal(fs.readFileSync(note, 'utf8'), 'example note')
+		assert.ok(fs.existsSync(legacy))
+		assert.equal(readHostIdentity(dir, true)?.path, legacy)
+		assert.equal(inspectBotLinks(opts).mounts[0]?.hostFileOk, false)
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		fs.unlinkSync(legacy)
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		if (process.platform !== 'win32') {
+			const rootLegacy = path.join(orcaRoot, 'HOST.md')
+			fs.writeFileSync(rootLegacy, buildHostFileText('host-demo'))
+			fs.symlinkSync(rootLegacy, legacy, 'file')
+			ensureHostFiles(opts)
+			assert.ok(fs.existsSync(legacy), 'root cleanup must not strand a retained bot legacy link')
+		}
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('read .host first and fall back to legacy HOST.md', () => {
 	const { root, orcaRoot, repoDir, bot } = setup('bot-host-read-')
 	try {
@@ -241,13 +294,15 @@ test('MCP get_host_identity reads .host before HOST.md', async () => {
 		assert.equal(fromRoot.hostTag, 'host-a')
 		assert.equal(path.resolve(fromRoot.hostFile ?? ''), path.join(orcaRoot, '.host'))
 
-		// Current text: the device line comes first.
+		// On the same device, the bot's valid text still takes precedence.
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-b'), 'utf8')
 		fs.writeFileSync(path.join(dir, '.host'), buildHostFileText('host-b', 'GPU desktop'), 'utf8')
 		const current = await callGetHostIdentity(dir, root)
 		assert.equal(current.hostTag, 'host-b')
 		assert.match(current.hostIdentity ?? '', /^当前设备：host-b（GPU desktop）/)
 		fs.unlinkSync(path.join(dir, '.host'))
 		fs.mkdirSync(path.join(dir, '.host'))
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-demo'))
 		fs.writeFileSync(path.join(dir, '.host', 'identity.md'), buildHostFileText('host-demo'))
 		const modern = await callGetHostIdentity(dir, root)
 		assert.equal(modern.hostTag, 'host-demo')
