@@ -6,6 +6,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { offerPaths, offersDir, readOffer, removeOffer } from './deploy.ts'
 import type { SyncResult } from './git-sync.ts'
+import { decodePng, encodePng } from './avatar-png.ts'
 import { writeHostManifest } from './hosts.ts'
 import { buildHostFileText } from './links.ts'
 import { stableProposeScriptPath, stableScriptDir } from './mcp-copy.ts'
@@ -423,7 +424,7 @@ test('worker start migrates HOST.md to .host, reads this device from .host, and 
 		const worker = await mountWorker({ default: createWorkerActivator(deps), deactivate }, { host })
 		await settleBackground()
 
-		assert.match(fs.readFileSync(path.join(botDir, '.host'), 'utf8'), /^当前设备：host-b（Desktop）\n/)
+		assert.match(fs.readFileSync(path.join(botDir, '.host', 'identity.md'), 'utf8'), /^当前设备：host-b（Desktop）\n/)
 		assert.equal(fs.existsSync(path.join(botDir, 'HOST.md')), false)
 		assert.equal(fs.existsSync(path.join(macBot, '.host')), false)
 
@@ -696,6 +697,38 @@ test('pull marks a missing local role once across reloads; the launch hook mount
 	} finally { fs.rmSync(h.root, { recursive: true, force: true }) }
 })
 
+test('a pull uses the new badge and role art after Git, without reporting local avatar paths to the fleet', async () => {
+	const h = makeHarness()
+	try {
+		const bot = legacyBot(h.root, 'bot-demo', 'lumen')
+		const output = path.join(bot, 'avatar.png')
+		fs.mkdirSync(path.join(h.repoDir, '.git'))
+		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
+		const activator = createWorkerActivator({ ...baseDeps(h, async () => {
+			assert.equal(fs.existsSync(output), false)
+			const roleDir = path.join(h.repoDir, 'bots', 'lumen')
+			const logoDir = path.join(h.repoDir, 'hosts', 'logos')
+			for (const dir of [roleDir, logoDir]) fs.mkdirSync(dir, { recursive: true })
+			fs.writeFileSync(path.join(roleDir, 'avatar.png'), png)
+			fs.writeFileSync(path.join(logoDir, 'host-demo.png'), png)
+			fs.writeFileSync(path.join(h.repoDir, 'fleet.json'), JSON.stringify({ hosts: { 'host-demo': { logo: 'hosts/logos/host-demo.png' } } }))
+			return { ...upToDate('abc1234', h.clock.now), outcome: 'pulled' }
+		}), mcpServerSource: null })
+		const host = mockHost({ settings: { repoUrl: 'git@example.invalid:fixtures/context.git', repoDir: h.repoDir, hostTag: 'host-demo' } })
+		const worker = await mountWorker({ default: activator, deactivate }, { host })
+		await worker.request('sync.now')
+		await h.waitForSettled(1)
+		const snapshot = await worker.request('sync.status')
+		assert.deepEqual(snapshot.mounts[0]?.avatar, { status: 'generated', path: output })
+		assert.equal(decodePng(fs.readFileSync(output)).width, 512)
+		assert.match(fs.readFileSync(path.join(h.repoDir, 'hosts', 'host-demo.json'), 'utf8'), /"sharedLinked": true/)
+		assert.ok(!fs.readFileSync(path.join(h.repoDir, 'hosts', 'host-demo.json'), 'utf8').includes('avatar'))
+		await worker.deactivate()
+	} finally {
+		fs.rmSync(h.root, { recursive: true, force: true })
+	}
+})
+
 test('pull-only links an existing role locally but cannot create a shared role, manifest or declaration', async () => {
 	const h = makeHarness()
 	try {
@@ -708,7 +741,8 @@ test('pull-only links an existing role locally but cannot create a shared role, 
 		})
 		await settleBackground()
 		assert.ok(fs.existsSync(path.join(dir, 'shared')))
-		assert.ok(fs.lstatSync(path.join(dir, '.host')).isFile())
+		assert.ok(fs.lstatSync(path.join(dir, '.host')).isSymbolicLink())
+		assert.ok(fs.statSync(path.join(dir, '.host', 'identity.md')).isFile())
 		await worker.request('sync.mountLinks')
 		assert.equal((await worker.request('sync.addRole', { roleId: 'new', label: 'New', keywords: ['New'], purpose: 'Read.' })).status, 'error')
 		assert.equal(fs.existsSync(path.join(h.repoDir, 'bots', 'beta')), false)
@@ -901,7 +935,8 @@ test('Deploy proposes <persona>@<device> from the declaration, hands the secreta
 		const shared = path.join(botDir, 'shared')
 		assert.ok(fs.lstatSync(shared).isSymbolicLink(), 'shared is a junction')
 		assert.equal(fs.realpathSync(shared), fs.realpathSync(path.join(h.repoDir, 'bots', 'analyst')))
-		assert.ok(fs.lstatSync(path.join(botDir, '.host')).isFile())
+		assert.ok(fs.lstatSync(path.join(botDir, '.host')).isSymbolicLink())
+		assert.ok(fs.statSync(path.join(botDir, '.host', 'identity.md')).isFile())
 		const done = await roleOf('analyst')
 		assert.equal(done?.deploy, undefined)
 		assert.deepEqual(done?.rows.find((r) => r.thisDevice)?.words, ['本机', '共享已挂载', '.host 正常'])

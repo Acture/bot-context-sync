@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { parseRootLedgers, parseRoles } from './config.ts'
+import { encodePng } from './avatar-png.ts'
 import {
 	buildGitEnv,
 	checkRepoHealth,
@@ -247,7 +248,7 @@ test('mountBotLinks wires shared symlinks and .host by role name', () => {
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot', 'shared')))
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot', 'shared-fleet')))
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot-7', 'shared')))
-		assert.match(fs.readFileSync(path.join(orcaRoot, 'bots', 'bot', '.host'), 'utf8'), /`host-a`/)
+		assert.match(fs.readFileSync(path.join(orcaRoot, 'bots', 'bot', '.host', 'identity.md'), 'utf8'), /`host-a`/)
 	} finally {
 		removeGitFixture(root)
 	}
@@ -499,6 +500,34 @@ test("sync commits only recent task context; rules, roster and other hosts' file
 		assert.equal(pushed3.trim(), 'ledger[ab].md')
 	} finally {
 		removeGitFixture(root)
+	}
+})
+
+test('binary sync accepts only the two public PNG asset shapes and blocks committed local avatar data', async () => {
+	const f = await setupBareAndClones()
+	try {
+		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
+		const assets = ['bots/alpha/avatar.png', 'hosts/logos/host-demo.png']
+		const local = ['.host/identity.md', 'avatar.png', 'bots/alpha/random.png', 'bots/alpha/.bot-context-sync-avatar.json']
+		for (const file of [...assets, ...local]) {
+			const dest = path.join(f.hostADir, file)
+			fs.mkdirSync(path.dirname(dest), { recursive: true })
+			fs.writeFileSync(dest, png)
+		}
+		writeFile(f.hostADir, 'hosts/logos/malformed.png', 'not a PNG')
+		await git(['-C', f.hostADir, 'add', '--', '.host/identity.md', 'avatar.png'])
+		const result = await runGitSync({ ...opts(f, f.hostADir, 'host-a'), rootLedgers: ['avatar.png'] })
+		assert.equal(result.outcome, 'pushed', result.message)
+		assert.match(result.warnings?.join('\n') ?? '', /malformed\.png/)
+		const files = await remoteFiles(f.bare)
+		for (const file of assets) assert.ok(files.includes(file), file)
+		for (const file of [...local, 'hosts/logos/malformed.png']) assert.ok(!files.includes(file), file)
+		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'example local files'])
+		const manual = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(manual.outcome, 'blocked', manual.message)
+		assert.deepEqual(await remoteFiles(f.bare), files)
+	} finally {
+		removeGitFixture(f.root)
 	}
 })
 

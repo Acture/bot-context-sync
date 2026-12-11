@@ -44,25 +44,42 @@ function slugifyHostTag(text) {
 /** Keep in step with orca-plugin.json "version" (a test checks it). The stable copy has no manifest to read. */
 const SERVER_VERSION = '0.0.3'
 
-/**
- * Find the host identity file: `.host` before legacy `HOST.md`, first in the bot's
- * working directory, then in ~/.orca. Returns { path, text, hostTag } or null.
- */
+// The stable MCP copy runs standalone; keep the layout in sync with links.ts.
 function readHostIdentity(dirs = [process.cwd(), path.join(os.homedir(), '.orca')]) {
 	for (const dir of dirs) {
-		for (const name of ['.host', 'HOST.md']) {
-			const file = path.join(dir, name)
-			let text
+		const hidden = path.join(dir, '.host')
+		const identity = path.join(hidden, 'identity.md')
+		const legacy = path.join(dir, 'HOST.md')
+		let actual = hidden
+		if (path.basename(path.dirname(dir)) === 'bots') {
 			try {
-				text = fs.readFileSync(file, 'utf8')
+				const raw = fs.readlinkSync(hidden).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+				const target = path.resolve(dir, raw)
+				const botRoot = fs.realpathSync.native(path.resolve(dir, '..', '..'))
+				const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
+				if (!path.relative(path.join(botRoot, '.host'), normalized)) {
+					actual = path.join(botRoot, '.host')
+				}
 			} catch {
-				continue
+				// Not a recognized link.
 			}
-			// Current files: `hostTag: <tag>` / `当前设备：<tag>` header; older files: `主机标识：`<tag>``.
-			const candidates = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
-				.map((re) => re.exec(text.trimStart())?.[1])
-				.filter((tag) => tag && HOST_TAG.test(tag))
-			return { path: file, text, hostTag: candidates[0] ?? null }
+		}
+		for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
+			try {
+				if (file === identity) {
+					const stat = fs.lstatSync(actual)
+					const parent = fs.realpathSync.native(path.dirname(actual))
+					if (!stat.isDirectory() || stat.dev !== fs.statSync(parent).dev || path.relative(path.join(parent, '.host'), fs.realpathSync.native(actual))) continue
+				}
+				const stat = fs.lstatSync(file)
+				if (!stat.isFile() && !((file === hidden && actual !== hidden || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
+				const text = fs.readFileSync(file, 'utf8')
+				const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
+					.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
+				if (file === hidden || file === legacy || hostTag) return { path: file, text, hostTag }
+			} catch {
+				// Try the compatible layout when a file is missing or unreadable.
+			}
 		}
 	}
 	return null
@@ -328,7 +345,7 @@ const TOOLS = [
 	},
 	{
 		name: 'get_host_identity',
-		description: 'Return the current host tag, the host identity file (.host, falling back to legacy HOST.md) and its text, the shared-sync repo directory, the pullOnly flag, the role folders in the repo, and the host-owned write paths.',
+		description: 'Return the current host tag, the host identity file (.host/identity.md, falling back to .host or legacy HOST.md) and its text, the shared-sync repo directory, the pullOnly flag, the role folders in the repo, and the host-owned write paths.',
 		inputSchema: { type: 'object', properties: {}, additionalProperties: false }
 	},
 	{

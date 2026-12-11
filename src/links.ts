@@ -1,6 +1,8 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { isDirectDirectory, sameFile, statIfPresent, writeAtomically } from './local-file.ts'
+import { syncBotAvatar, syncHostLogo } from './avatar-files.ts'
 import type { RoleDef } from './config.ts'
 import { windowsPathProblem } from './paths.ts'
 import type { HostTag, MountEntry, MountResult, PruneResult } from './protocol.ts'
@@ -120,7 +122,7 @@ function readLinkTarget(linkPath: string): string | null {
 			return null
 		}
 		// Windows junctions may come back as `\\?\C:\...` and/or with a trailing separator.
-		const raw = fs.readlinkSync(linkPath).replace(/^\\\\\?\\/, '')
+		const raw = fs.readlinkSync(linkPath).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
 		return path.resolve(path.dirname(linkPath), raw)
 	} catch {
 		return null
@@ -129,9 +131,13 @@ function readLinkTarget(linkPath: string): string | null {
 
 function samePath(a: string, b: string): boolean {
 	const norm = (p: string): string => {
-		const resolved = path.resolve(p)
-		const trimmed = resolved.length > path.parse(resolved).root.length ? resolved.replace(/[\/]+$/, '') : resolved
-		return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+		let resolved = path.resolve(p)
+		try {
+			resolved = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved))
+		} catch {
+			// A dangling target still has a lexical path.
+		}
+		return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 	}
 	return norm(a) === norm(b)
 }
@@ -139,7 +145,28 @@ function samePath(a: string, b: string): boolean {
 function isInside(child: string, parent: string): boolean {
 	const rel = path.relative(path.resolve(parent), path.resolve(child))
 	const relNorm = process.platform === 'win32' ? rel.toLowerCase() : rel
-	return relNorm === '' || (!relNorm.startsWith('..') && !path.isAbsolute(relNorm))
+	return relNorm !== '..' && !relNorm.startsWith(`..${path.sep}`) && !path.isAbsolute(relNorm)
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+	const canonical = (p: string): string => {
+		if (fs.existsSync(p)) return fs.realpathSync(p)
+		const parent = path.dirname(p)
+		return parent === p ? p : path.join(canonical(parent), path.basename(p))
+	}
+	const aa = canonical(path.resolve(a)), bb = canonical(path.resolve(b))
+	return isInside(aa, bb) || isInside(bb, aa)
+}
+
+function avatarLogo(orcaRoot: string, repoDir: string, source: unknown, write: boolean): ReturnType<typeof syncHostLogo> {
+	const hostDir = path.join(orcaRoot, HOST_FILE)
+	try {
+		if (!fs.existsSync(path.join(repoDir, '.git'))) return { kind: 'missing' }
+		if (pathsOverlap(hostDir, repoDir)) return { kind: 'invalid' }
+		return syncHostLogo(hostDir, repoDir, source, write)
+	} catch {
+		return { kind: 'invalid' }
+	}
 }
 
 function isLinkPointingTo(linkPath: string, expectedTarget: string): boolean {
@@ -165,8 +192,11 @@ function ensureDirLink(linkPath: string, targetPath: string, platform: NodeJS.Pl
 		if (!repair || actual === null || !isInside(actual, path.join(repoDir, 'bots'))) throw new Error(`Refusing to replace unmanaged or mismatched link: ${linkPath}`)
 		removeLinkOnly(linkPath)
 	}
-	const linkType: fs.symlink.Type = platform === 'win32' ? 'junction' : 'dir'
-	fs.symlinkSync(targetPath, linkPath, linkType)
+	fs.symlinkSync(targetPath, linkPath, directoryLinkType(platform))
+}
+
+export function directoryLinkType(platform: NodeJS.Platform): fs.symlink.Type {
+	return platform === 'win32' ? 'junction' : 'dir'
 }
 
 /** Remove a symlink/junction itself, never the directory it points to. Throws on a real directory. */
@@ -197,33 +227,37 @@ function isSymlinkPresent(target: string): boolean {
 	}
 }
 
-/** Hidden per-bot host identity file. */
 export const HOST_FILE = '.host'
-/** Legacy visible name early versions wrote; still read as a fallback. */
+export const IDENTITY_FILE = 'identity.md'
 export const LEGACY_HOST_FILE = 'HOST.md'
+const HOST_MIGRATION = '.host.bot-context-sync-migration'
 
-/** Path of the host identity file in `dir`: `.host` first, then legacy `HOST.md`; null when neither exists. */
+function hostRootForBot(dir: string): string | null {
+	return path.basename(path.dirname(dir)) === 'bots' ? path.join(dir, '..', '..', HOST_FILE) : null
+}
+
 export function findHostFile(dir: string): string | null {
-	for (const name of [HOST_FILE, LEGACY_HOST_FILE]) {
-		const candidate = path.join(dir, name)
-		if (fs.existsSync(candidate)) {
-			return candidate
+	return readHostIdentity(dir)?.path ?? null
+}
+
+export function readHostIdentity(dir: string, requireTag = false): { path: string; text: string } | null {
+	const hidden = path.join(dir, HOST_FILE)
+	const root = hostRootForBot(dir)
+	const knownLink = root !== null && isLinkPointingTo(hidden, root)
+	const actual = knownLink ? root : hidden
+	const legacy = path.join(dir, LEGACY_HOST_FILE)
+	for (const file of [path.join(hidden, IDENTITY_FILE), hidden, path.join(path.dirname(actual), HOST_MIGRATION), legacy]) {
+		try {
+			if (file === path.join(hidden, IDENTITY_FILE) && !isDirectDirectory(actual)) continue
+			const stat = fs.lstatSync(file)
+			if (!stat.isFile() && !((file === hidden && knownLink || file === legacy && stat.isSymbolicLink()) && fs.statSync(file).isFile())) continue
+			const text = fs.readFileSync(file, 'utf8')
+			if (!(requireTag || file !== hidden && file !== legacy) || parseHostTagFromText(text)) return { path: file, text }
+		} catch {
+			// Try the compatible layout when a file is missing or unreadable.
 		}
 	}
 	return null
-}
-
-/** Read the host identity text from `dir` (`.host` first, then `HOST.md`). */
-export function readHostIdentity(dir: string): { path: string; text: string } | null {
-	const found = findHostFile(dir)
-	if (!found) {
-		return null
-	}
-	try {
-		return { path: found, text: fs.readFileSync(found, 'utf8') }
-	} catch {
-		return null
-	}
 }
 
 /**
@@ -250,6 +284,7 @@ function removeLegacyHostMd(dir: string, orcaRoot: string): string | null {
 		fs.unlinkSync(legacy)
 		return legacy
 	}
+	if (!stat.isFile()) return null
 	let text: string
 	try {
 		text = fs.readFileSync(legacy, 'utf8')
@@ -263,49 +298,83 @@ function removeLegacyHostMd(dir: string, orcaRoot: string): string | null {
 	return legacy
 }
 
-function readTextOrNull(file: string): string | null {
-	try {
-		return fs.readFileSync(file, 'utf8')
-	} catch {
-		return null
+function migrateHostFile(dir: string, root: boolean, mount?: { target: string; platform: NodeJS.Platform }): boolean {
+	const hidden = path.join(dir, HOST_FILE)
+	const backup = path.join(dir, HOST_MIGRATION)
+	const identity = path.join(hidden, IDENTITY_FILE)
+	const old = statIfPresent(hidden)
+	let saved = statIfPresent(backup)
+	if (old?.isFile()) {
+		const text = fs.readFileSync(hidden, 'utf8')
+		if (!parseHostTagFromText(text) || (!root && !isGeneratedHostText(text))) return false
+		if (!saved) {
+			fs.linkSync(hidden, backup)
+			saved = fs.lstatSync(backup)
+		}
+		if (!saved.isFile() || !sameFile(old, saved) || !sameFile(old, fs.lstatSync(hidden))) throw new Error('Unrecognized .host migration backup')
+		fs.unlinkSync(hidden)
 	}
-}
-
-/** Write `text` to `file` only when its content differs. Returns whether it wrote. */
-function writeIfDifferent(file: string, text: string): boolean {
-	if (isSymlinkPresent(file)) {
-		const stat = fs.lstatSync(file)
-		if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`Refusing to overwrite unmanaged host file: ${file}`)
-		const previous = readTextOrNull(file)
-		if (previous === text) return false
-		if (!previous || !isGeneratedHostText(previous)) throw new Error(`Refusing to overwrite unmanaged host file: ${file}`)
-		fs.writeFileSync(file, text, 'utf8')
-	} else fs.writeFileSync(file, text, { flag: 'wx' })
+	if (!saved) return false
+	const text = saved.isFile() ? fs.readFileSync(backup, 'utf8') : ''
+	if (!parseHostTagFromText(text) || (!root && !isGeneratedHostText(text))) throw new Error('Unrecognized .host migration backup')
+	const current = statIfPresent(hidden)
+	if (mount && (!current || isLinkPointingTo(hidden, mount.target))) {
+		const targetIdentity = path.join(mount.target, IDENTITY_FILE)
+		const bytes = fs.readFileSync(backup)
+		const targetBytes = fs.readFileSync(targetIdentity)
+		if (bytes.length === targetBytes.length && bytes.every((byte, i) => byte === targetBytes[i])) {
+			if (!current) fs.symlinkSync(path.resolve(mount.target), hidden, directoryLinkType(mount.platform))
+			fs.unlinkSync(backup)
+			return true
+		}
+	}
+	if (!current) fs.mkdirSync(hidden)
+	if (!isDirectDirectory(hidden)) throw new Error('Unsafe .host migration destination')
+	const installed = statIfPresent(identity)
+	if (!installed) fs.linkSync(backup, identity)
+	else if (!installed.isFile() || !sameFile(installed, saved)) throw new Error('Existing identity retained alongside .host migration backup')
+	fs.unlinkSync(backup)
 	return true
 }
 
-/**
- * Make `<botDir>/.host` carry `hostText`: a plain file on Windows, a symlink to `<orcaRoot>/.host`
- * elsewhere (an existing regular file is kept as a file). Touches nothing when it is already right.
- * Returns whether anything changed.
- */
-function ensureHostFile(botDir: string, rootHostPath: string, hostText: string, platform: NodeJS.Platform): boolean {
+function ensureRootIdentity(orcaRoot: string, hostText: string, description: string): boolean {
+	const migrated = migrateHostFile(orcaRoot, true)
+	const hidden = path.join(orcaRoot, HOST_FILE)
+	if (!statIfPresent(hidden)) fs.mkdirSync(hidden)
+	if (!isDirectDirectory(hidden)) throw new Error(`Refusing to replace unmanaged host path: ${hidden}`)
+	const file = path.join(hidden, IDENTITY_FILE)
+	const stat = statIfPresent(file)
+	if (!stat) {
+		writeAtomically(file, hostText, true)
+		return true
+	}
+	if (!stat.isFile()) throw new Error(`Refusing to overwrite unmanaged host file: ${file}`)
+	const previous = fs.readFileSync(file, 'utf8')
+	if (!parseHostTagFromText(previous)) throw new Error(`Invalid host identity: ${file}`)
+	if (migrated || previous === hostText || !isGeneratedHostText(previous)) return migrated
+	const oldTag = parseHostTagFromText(previous)
+	const newTag = parseHostTagFromText(hostText)
+	const oldDescription = /^当前设备：\s*[a-z0-9-]+（(.*)）\s*$/m.exec(previous.trimStart())?.[1]
+	if (oldTag === newTag && (!description || oldDescription === description.replace(/\s+/g, ' ').trim())) return false
+	writeAtomically(file, hostText)
+	return true
+}
+
+function ensureHostFile(botDir: string, rootHostPath: string, platform: NodeJS.Platform): boolean {
 	const dst = path.join(botDir, HOST_FILE)
-	if (platform === 'win32') {
-		if (isLinkPointingTo(dst, rootHostPath)) return false
-		return writeIfDifferent(dst, hostText)
-	}
-	if (isSymlinkPresent(dst)) {
-		const stat = fs.lstatSync(dst)
-		if (!stat.isSymbolicLink()) {
-			return writeIfDifferent(dst, hostText)
+	if (migrateHostFile(botDir, false, { target: rootHostPath, platform })) return true
+	const stat = statIfPresent(dst)
+	if (stat) {
+		if (stat.isDirectory() || stat.isFile()) return false
+		if (!isLinkPointingTo(dst, rootHostPath)) return false
+		try {
+			if (fs.statSync(dst).isDirectory()) return false
+		} catch {
+			// A legacy file symlink may not open as a directory on Windows.
 		}
-		if (isLinkPointingTo(dst, rootHostPath)) {
-			return false
-		}
-		throw new Error(`Refusing to replace unmanaged host link: ${dst}`)
+		removeLinkOnly(dst)
 	}
-	fs.symlinkSync(rootHostPath, dst, 'file')
+	fs.symlinkSync(path.resolve(rootHostPath), dst, directoryLinkType(platform))
 	return true
 }
 
@@ -349,7 +418,7 @@ type BotDirInfo = {
 /** List every folder under `<orcaRoot>/bots`, resolving its current bot name and role from bot.json. */
 function listBotDirs(orcaRoot: string, roles: readonly RoleDef[] = []): BotDirInfo[] {
 	const botsRoot = path.join(orcaRoot, 'bots')
-	if (!fs.existsSync(botsRoot) || fs.lstatSync(botsRoot).isSymbolicLink()) {
+	if (!isDirectDirectory(botsRoot)) {
 		return []
 	}
 	const result: BotDirInfo[] = []
@@ -358,6 +427,7 @@ function listBotDirs(orcaRoot: string, roles: readonly RoleDef[] = []): BotDirIn
 			continue
 		}
 		const botDir = path.join(botsRoot, entry.name)
+		if (!isDirectDirectory(botDir)) continue
 		let botName: string | null = null
 		let id: string | null = null
 		try {
@@ -573,23 +643,20 @@ function describeStale(s: StaleLink): string {
 }
 
 function hostFileState(botDir: string): Pick<MountEntry, 'hostMdLinked' | 'hostFileOk' | 'legacyHostFile'> {
-	const hostFile = path.join(botDir, HOST_FILE)
-	const hostFileOk = isSymlinkPresent(hostFile) && (fs.lstatSync(hostFile).isFile() || (
-		isLinkPointingTo(hostFile, path.join(botDir, '..', '..', HOST_FILE)) && fs.existsSync(hostFile)
-	))
+	const identity = readHostIdentity(botDir)
+	const hostFileOk = identity !== null && path.basename(identity.path) !== LEGACY_HOST_FILE
 	const legacyHostFile = isSymlinkPresent(path.join(botDir, LEGACY_HOST_FILE))
 	return { hostMdLinked: hostFileOk || legacyHostFile, hostFileOk, legacyHostFile }
 }
 
-/**
- * Read-only check of this device's bot mounts and host identity files (`.host`, legacy `HOST.md`).
- * Bots of other devices are listed in `paired` and never counted as missing.
- */
+/** Inspect local mounts; only an explicit avatar write pass can modify files. */
 export function inspectBotLinks(
-	options: { orcaRoot?: string; repoDir: string } & OwnershipOptions
+	options: { orcaRoot?: string; repoDir: string; avatars?: { logoPath: unknown; write: boolean } } & OwnershipOptions
 ): { mounts: MountEntry[]; errors: string[]; paired: PairedBot[] } {
 	const orcaRoot = options.orcaRoot ?? path.join(os.homedir(), '.orca')
 	const mounts: MountEntry[] = []
+	const avatarOptions = options.avatars
+	const logo = avatarOptions && avatarLogo(orcaRoot, options.repoDir, avatarOptions.logoPath, avatarOptions.write)
 	for (const bot of scanBotDirs(orcaRoot, options)) {
 		const expectedShared = path.join(options.repoDir, 'bots', bot.role)
 		const sharedLinked = isLinkPointingTo(path.join(bot.botDir, 'shared'), expectedShared)
@@ -601,6 +668,7 @@ export function inspectBotLinks(
 			role: bot.role,
 			sharedLinked,
 			...hostState,
+			...(logo && avatarOptions ? { avatar: syncBotAvatar({ ...bot, repoDir: options.repoDir, sharedLinked }, logo, avatarOptions.write) } : {}),
 			healthy: sharedLinked && hostState.hostFileOk === true
 		})
 	}
@@ -647,8 +715,9 @@ export function ensureHostFiles(
 	const hostText = buildHostFileText(options.hostTag, options.hostDescription)
 	try {
 		fs.mkdirSync(orcaRoot, { recursive: true })
-		if (writeIfDifferent(rootHostPath, hostText)) {
-			result.written.push(rootHostPath)
+		if (options.repoDir && pathsOverlap(rootHostPath, options.repoDir)) throw new Error('Host data must stay outside the shared clone')
+		if (ensureRootIdentity(orcaRoot, hostText, options.hostDescription ?? '')) {
+			result.written.push(path.join(rootHostPath, IDENTITY_FILE))
 		}
 	} catch (err) {
 		result.errors.push(`${rootHostPath}: ${err instanceof Error ? err.message : String(err)}`)
@@ -665,10 +734,11 @@ export function ensureHostFiles(
 			continue
 		}
 		try {
-			if (ensureHostFile(bot.botDir, rootHostPath, hostText, platform)) {
+			if (options.repoDir && pathsOverlap(bot.botDir, options.repoDir)) throw new Error('Bot must stay outside the shared clone')
+			if (ensureHostFile(bot.botDir, rootHostPath, platform)) {
 				result.written.push(path.join(bot.botDir, HOST_FILE))
 			}
-			const removed = removeLegacyHostMd(bot.botDir, orcaRoot)
+			const removed = hostFileState(bot.botDir).hostFileOk ? removeLegacyHostMd(bot.botDir, orcaRoot) : null
 			if (removed) {
 				result.legacyRemoved.push(removed)
 			} else if (isSymlinkPresent(legacyPath)) {
@@ -677,7 +747,7 @@ export function ensureHostFiles(
 		} catch (err) {
 			result.errors.push(`${bot.folder}: ${err instanceof Error ? err.message : String(err)}`)
 		}
-		if (options.autoLink && options.repoDir && bot.role && fs.existsSync(path.join(options.repoDir, '.git'))) {
+		if (options.autoLink && options.repoDir && bot.role && !pathsOverlap(bot.botDir, options.repoDir) && fs.existsSync(path.join(options.repoDir, '.git'))) {
 			try {
 				const roleDir = path.join(options.repoDir, 'bots', bot.role)
 				if (windowsPathProblem(`bots/${bot.role}`)) throw new Error('Role folder name is not cross-platform safe')
@@ -723,6 +793,7 @@ export function mountBotLinks(
 		platform?: NodeJS.Platform
 		pruneStale?: boolean
 		pullOnly?: boolean
+		logoPath?: unknown
 	} & Omit<OwnershipOptions, 'hostTag'>
 ): MountResult {
 	const orcaRoot = options.orcaRoot ?? path.join(os.homedir(), '.orca')
@@ -731,7 +802,10 @@ export function mountBotLinks(
 	fs.mkdirSync(orcaRoot, { recursive: true })
 	const rootHostPath = path.join(orcaRoot, HOST_FILE)
 	const hostText = buildHostFileText(options.hostTag, options.hostDescription)
-	try { writeIfDifferent(rootHostPath, hostText) } catch (err) {
+	try {
+		if (pathsOverlap(rootHostPath, options.repoDir)) throw new Error('Host data must stay outside the shared clone')
+		ensureRootIdentity(orcaRoot, hostText, options.hostDescription ?? '')
+	} catch (err) {
 		return { hostTag: options.hostTag, mounted: [], errors: [(err as Error).message] }
 	}
 	const legacyRemoved: string[] = []
@@ -742,6 +816,7 @@ export function mountBotLinks(
 	// Never create folders inside a repo that has not been cloned yet: that would make the later
 	// clone fail because the destination is no longer empty.
 	const repoReady = fs.existsSync(path.join(options.repoDir, '.git'))
+	const logo = avatarLogo(orcaRoot, options.repoDir, options.logoPath, repoReady)
 
 	for (const bot of bots) {
 		const roleDir = path.join(options.repoDir, 'bots', bot.role)
@@ -750,14 +825,16 @@ export function mountBotLinks(
 			if (!repoReady) {
 				throw new Error(`shared repository not cloned yet at ${options.repoDir}; run Sync Now first`)
 			}
+			if (pathsOverlap(bot.botDir, options.repoDir)) throw new Error('Bot must stay outside the shared clone')
 			assertNoSymlinkBetween(options.repoDir, roleDir)
 			if (windowsPathProblem(`bots/${bot.role}`)) throw new Error('Role folder name is not cross-platform safe')
 			ensureDirLink(sharedPath, roleDir, platform, options.repoDir, !options.pullOnly, true)
 			if (isFleetRole(bot.role, options.roles)) {
 				ensureDirLink(path.join(bot.botDir, 'shared-fleet'), path.join(options.repoDir, 'bots'), platform, options.repoDir, !options.pullOnly, true)
 			}
-			ensureHostFile(bot.botDir, rootHostPath, hostText, platform)
-			const removedLegacy = removeLegacyHostMd(bot.botDir, orcaRoot)
+			ensureHostFile(bot.botDir, rootHostPath, platform)
+			const hostState = hostFileState(bot.botDir)
+			const removedLegacy = hostState.hostFileOk ? removeLegacyHostMd(bot.botDir, orcaRoot) : null
 			if (removedLegacy) {
 				legacyRemoved.push(removedLegacy)
 			}
@@ -767,8 +844,9 @@ export function mountBotLinks(
 				botName: bot.botName,
 				role: bot.role,
 				sharedLinked: true,
-				...hostFileState(bot.botDir),
-				healthy: true
+				...hostState,
+				avatar: syncBotAvatar({ ...bot, repoDir: options.repoDir, sharedLinked: true }, logo, true),
+				healthy: hostState.hostFileOk === true
 			})
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err)
@@ -780,6 +858,7 @@ export function mountBotLinks(
 				role: bot.role,
 				sharedLinked: isLinkPointingTo(sharedPath, roleDir),
 				...hostFileState(bot.botDir),
+				avatar: { status: 'skipped', path: path.join(bot.botDir, 'avatar.png') },
 				healthy: false,
 				error: msg
 			})

@@ -8,6 +8,7 @@ import { syncDeclaration } from './declaration-git.ts'
 import { heartbeatTransaction, type HeartbeatRequest } from './heartbeat-git.ts'
 import { removeWithRetry, type CleanupDeps } from './git-cleanup.ts'
 import { excludedHost } from './failover.ts'
+import { AVATAR_STATE_FILE, validateSharedAvatarAsset } from './avatar-files.ts'
 import type { Declaration, HostTag, SyncOutcome } from './protocol.ts'
 
 export type SyncOptions = {
@@ -30,20 +31,39 @@ export type SyncOptions = {
 
 export type PushScopeDecision = 'push' | 'unsafe-name' | 'out-of-scope'
 
+function sharedAvatarAsset(file: string): boolean {
+	return /^bots\/[^/]+\/avatar\.png$/.test(file) || /^hosts\/logos\/[^/]+\.png$/.test(file)
+}
+
+function localIdentityOrAvatar(file: string): boolean {
+	return file.split('/').some((part) => {
+		const name = part.toLowerCase()
+		return name === '.host' || name.startsWith('.host.bot-context-sync-') || name === AVATAR_STATE_FILE ||
+			name.startsWith(`${AVATAR_STATE_FILE}.tmp-`) || name.startsWith('avatar.png.tmp-') ||
+			(name === 'avatar.png' && !sharedAvatarAsset(file))
+	})
+}
+
+async function hasLocalIdentityOrAvatarCommits(git: Git, range: string): Promise<boolean> {
+	return (await nameList(git, ['log', '-m', '--format=', '--name-only', '--no-renames', range])).some(localIdentityOrAvatar)
+}
+
 /**
  * Whether a repo-relative path (forward slashes) is recent task context this host pushes:
- * `bots/<role>/log/**`, `bots/<role>/memory.<host>.md`, the host's root-level ledger files, and the
- * host's own bot manifest `hosts/<host>.json`. Everything else (rules, skills, roster,
+ * `bots/<role>/log/**`, `bots/<role>/memory.<host>.md`, the host's root-level ledgers and manifest,
+ * `bots/<role>/avatar.png` and `hosts/logos/*.png`. Everything else (rules, skills, roster,
  * README, other hosts' memory) is pull-only. A path in that scope with a name Windows cannot check
  * out is `unsafe-name`: never pushed (it would stop every Windows device from syncing), reported.
  */
 export function pushScopeDecision(file: string, hostTag: HostTag, rootLedgers: readonly string[]): PushScopeDecision {
 	const parts = file.split('/')
-	if (parts.some((p) => p === '' || p === '.' || p === '..')) {
+	if (localIdentityOrAvatar(file) || parts.some((p) => p === '' || p === '.' || p === '..')) {
 		return 'out-of-scope'
 	}
 	let inScope: boolean
-	if (parts.length === 1) {
+	if (sharedAvatarAsset(file)) {
+		inScope = true
+	} else if (parts.length === 1) {
 		inScope = rootLedgers.includes(parts[0])
 	} else if (parts[0] === 'hosts') {
 		inScope = parts.length === 2 && parts[1] === `${hostTag}.json`
@@ -931,6 +951,14 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const file = entry.slice(3)
 					const decision = pushScopeDecision(file, options.hostTag, rootLedgers)
 					if (decision === 'push') {
+						if (sharedAvatarAsset(file)) {
+							try {
+								validateSharedAvatarAsset(repoDir, file)
+							} catch {
+								warnings.push(`Not pushed: invalid or unsafe PNG asset ${file}`)
+								continue
+							}
+						}
 						inScope.push(file)
 					} else if (decision === 'unsafe-name') {
 						unsafe.push(file)
@@ -1062,6 +1090,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 				return finish('synced', 'The shared repository is empty (pull-only: nothing pushed)', await headSha())
 			}
 			const branch = current || 'main'
+			if (await hasLocalIdentityOrAvatarCommits(git, 'HEAD')) {
+				return finish('blocked', 'Not pushed: local host identity or avatar files are in commit history', await headSha())
+			}
 			try {
 				await git(['push', '-u', 'origin', `HEAD:refs/heads/${branch}`], { timeout: GIT_TIMEOUTS.network })
 			} catch (err) {
@@ -1193,6 +1224,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const ts = formatCompactStamp(new Date())
 
 					await git(['rebase', '--abort']).catch(() => undefined)
+					if ([...conflictSet].some(sharedAvatarAsset) || localFiles.some(localIdentityOrAvatar)) {
+						return finish('error', 'Avatar asset conflict or local identity file in commit history; local commits kept for manual resolution', await headSha())
+					}
 					// `reset --hard` deletes untracked files where an incoming file goes (a file held back by the
 					// secret check, say). Stop instead; nothing has been reset yet.
 					const untracked = await nameList(git, ['ls-files', '--others'])
@@ -1280,6 +1314,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		if (!options.pullOnly) {
 			const ahead = Number.parseInt((await git(['rev-list', '--count', `${upstream}..HEAD`])).stdout.trim(), 10) || 0
 			if (ahead > 0) {
+				if (await hasLocalIdentityOrAvatarCommits(git, `${upstream}..HEAD`)) {
+					return finish('blocked', 'Not pushed: local host identity or avatar files are in commit history', await headSha())
+				}
 				if (skip.prefix.length > 0) {
 					const skippedSet = new Set(skip.skipped)
 					const deleted = (await nameList(git, ['diff', '--name-only', '--no-renames', '--diff-filter=D', upstream, 'HEAD'])).filter((f) =>

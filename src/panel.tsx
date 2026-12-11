@@ -218,7 +218,8 @@ function fallbackRoles(state: SyncSnapshot): RoleGroup[] {
 			thisDevice: true,
 			words: ['本机', m.sharedLinked ? '共享已挂载' : '共享缺失', m.hostMdLinked ? '.host 正常' : '.host 缺失'],
 			tone: m.healthy ? 'ok' : 'warning',
-			folder: m.folder
+			folder: m.folder,
+			avatar: m.avatar
 		})
 		groups.set(m.role, rows)
 	}
@@ -229,9 +230,21 @@ function rowIcon(row: RosterRow): 'check' | 'warning' | 'info' {
 	return row.tone === 'ok' ? 'check' : row.tone === 'warning' ? 'warning' : 'info'
 }
 
+const avatarLabels = {
+	generated: '头像已生成',
+	skipped: '头像已跳过',
+	invalid: '头像无效或无法生成',
+	existing: '保留现有头像',
+	'not-generated': '头像未生成'
+}
+
 function rowDescription(row: RosterRow, withFolder: boolean): string {
-	const words = withFolder && row.folder ? [...row.words, `文件夹 ${row.folder}`] : row.words
-	return words.join(' · ')
+	return [
+		...row.words,
+		...(row.avatar ? [avatarLabels[row.avatar.status]] : []),
+		...(withFolder && row.folder ? [`文件夹 ${row.folder}`] : []),
+		...(withFolder && row.avatar ? [row.avatar.path] : [])
+	].join(' · ')
 }
 
 function toneForOutcome(outcome: SyncOutcome): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
