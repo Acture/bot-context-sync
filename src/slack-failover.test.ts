@@ -628,7 +628,7 @@ test('after a successful tick, an unsafe ledger pauses the next reconcile withou
 		{ name: 'gone', change: (rows) => rows.filter((row) => row.id !== 'old') },
 		{ name: 'schedule', change: (rows) => rows.map((row) => {
 			if (row.id !== 'old') return row
-			const next = { ...row, rrule: 'FREQ=DAILY', dtstart: 1_700_000_000_000 }
+			const next: Record<string, unknown> = { ...row, rrule: 'FREQ=DAILY', dtstart: 1_700_000_000_000 }
 			delete next.on
 			return next
 		}) },
