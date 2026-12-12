@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { assert, test } from 'orca/testing'
 import { parseRootLedgers, parseRoles } from './config.ts'
+import { encodePng, MAX_PNG_BYTES } from './avatar-png.ts'
 import {
 	buildGitEnv,
 	checkRepoHealth,
@@ -247,7 +248,7 @@ test('mountBotLinks wires shared symlinks and .host by role name', () => {
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot', 'shared')))
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot', 'shared-fleet')))
 		assert.ok(fs.existsSync(path.join(orcaRoot, 'bots', 'bot-7', 'shared')))
-		assert.match(fs.readFileSync(path.join(orcaRoot, 'bots', 'bot', '.host'), 'utf8'), /`host-a`/)
+		assert.match(fs.readFileSync(path.join(orcaRoot, 'bots', 'bot', '.host', 'identity.md'), 'utf8'), /`host-a`/)
 	} finally {
 		removeGitFixture(root)
 	}
@@ -502,6 +503,98 @@ test("sync commits only recent task context; rules, roster and other hosts' file
 	}
 })
 
+test('binary sync accepts only the two public PNG asset shapes and blocks committed local avatar data', async () => {
+	const f = await setupBareAndClones()
+	try {
+		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
+		const assets = ['bots/alpha/avatar.png', 'hosts/logos/host-demo.png']
+		const local = ['.host/identity.md', 'avatar.png', 'bots/alpha/random.png', 'bots/alpha/.bot-context-sync-avatar.json', 'HOST.md']
+		for (const file of [...assets, ...local]) {
+			const dest = path.join(f.hostADir, file)
+			fs.mkdirSync(path.dirname(dest), { recursive: true })
+			fs.writeFileSync(dest, png)
+		}
+		writeFile(f.hostADir, 'hosts/logos/malformed.png', 'not a PNG')
+		await git(['-C', f.hostADir, 'add', '--', 'HOST.md'])
+		const result = await runGitSync({ ...opts(f, f.hostADir, 'host-a'), rootLedgers: ['avatar.png', 'HOST.md'] })
+		assert.equal(result.outcome, 'pushed', result.message)
+		assert.match(result.warnings?.join('\n') ?? '', /malformed\.png/)
+		const files = await remoteFiles(f.bare)
+		for (const file of assets) assert.ok(files.includes(file), file)
+		for (const file of [...local, 'hosts/logos/malformed.png']) assert.ok(!files.includes(file), file)
+		fs.unlinkSync(path.join(f.hostADir, assets[0]))
+		const deletion = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(deletion.outcome, 'pushed', deletion.message)
+		const afterDeletion = await remoteFiles(f.bare)
+		assert.deepEqual(afterDeletion, files.filter((file) => file !== assets[0]))
+		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'example local identity'])
+		const manual = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(manual.outcome, 'blocked', manual.message)
+		assert.deepEqual(await remoteFiles(f.bare), afterDeletion)
+	} finally {
+		removeGitFixture(f.root)
+	}
+})
+
+test('private legacy identity paths cannot be selected as ledgers or logs', () => {
+	assert.equal(isInPushScope('HOST.md', 'host-demo', ['HOST.md']), false)
+	assert.equal(isInPushScope('bots/lumen/log/host.MD', 'host-demo', []), false)
+})
+
+test('outbound commits validate stored avatar bytes and mode rather than the working file', async () => {
+	const f = await setupBareAndClones()
+	try {
+		await git(['-C', f.hostADir, 'config', 'diff.ignoreSubmodules', 'all'])
+		const asset = 'bots/alpha/avatar.png'
+		const png = encodePng({ width: 1, height: 1, rgba: Uint8Array.of(20, 45, 60, 255) })
+		const commit = async (message: string) => {
+			await git(['-C', f.hostADir, 'add', '--', asset])
+			await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', message])
+		}
+		const saved = await remoteFiles(f.bare)
+		writeFile(f.hostADir, asset, 'synthetic non-image')
+		await commit('invalid artwork')
+		fs.writeFileSync(path.join(f.hostADir, asset), png)
+		await commit('replace artwork')
+		const invalid = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(invalid.outcome, 'blocked', invalid.message)
+		assert.match(invalid.message, /invalid.*PNG.*bots\/alpha\/avatar\.png/i)
+		assert.deepEqual(await remoteFiles(f.bare), saved)
+		if (process.platform !== 'win32') {
+			const other = 'hosts/logos/host-demo.png'
+			fs.mkdirSync(path.join(f.hostBDir, 'hosts', 'logos'), { recursive: true })
+			fs.symlinkSync('example-reference.png', path.join(f.hostBDir, other), 'file')
+			await git(['-C', f.hostBDir, 'add', '--', other])
+			await git(['-C', f.hostBDir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'symbolic artwork'])
+			const mode = await runGitSync(opts(f, f.hostBDir, 'host-b'))
+			assert.equal(mode.outcome, 'blocked', mode.message)
+			assert.match(mode.message, /mode.*hosts\/logos\/host-demo\.png/i)
+			assert.deepEqual(await remoteFiles(f.bare), saved)
+		}
+	} finally {
+		removeGitFixture(f.root)
+	}
+})
+
+test('outgoing artwork validation rejects a gitlink with submodule display ignored', async () => {
+	const f = await setupBareAndClones()
+	try {
+		const asset = 'bots/alpha/avatar.png'
+		const local = ['-C', f.hostADir]
+		await git([...local, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--', f.bare, asset])
+		await git([...local, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Add local submodule fixture'])
+		assert.match(await git([...local, 'ls-tree', 'HEAD', '--', asset]), /^160000 commit /)
+		await git([...local, 'config', 'diff.ignoreSubmodules', 'all'])
+		const before = await remoteFiles(f.bare)
+		const result = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(result.outcome, 'blocked', result.message)
+		assert.match(result.message, /mode.*bots\/alpha\/avatar\.png/i)
+		assert.deepEqual(await remoteFiles(f.bare), before)
+	} finally {
+		removeGitFixture(f.root)
+	}
+})
+
 test('conflict recovery keeps local changes under non-ASCII role folders', async () => {
 	const f = await setupBareAndClones({ files: { 'bots/助手/log/shared.md': '# Log\nline1\n' } })
 	try {
@@ -712,6 +805,28 @@ test('an empty shared repository works: the first device with changes creates it
 	}
 })
 
+test('first publication checks object size even when the checkout is clean', async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-asset-limit-demo-'))
+	try {
+		const bare = path.join(root, 'remote.git')
+		await git(['init', '--bare', '-b', 'main', bare])
+		const f: Fixture = { root, bare, hostADir: path.join(root, 'a'), hostBDir: path.join(root, 'b'), cfgPath: path.join(root, 'git-sync.gitconfig') }
+		assert.equal((await runGitSync(opts(f, f.hostADir, 'host-a'))).outcome, 'synced')
+		const asset = 'hosts/logos/host-demo.png'
+		const file = path.join(f.hostADir, asset)
+		fs.mkdirSync(path.dirname(file), { recursive: true })
+		fs.writeFileSync(file, new Uint8Array(MAX_PNG_BYTES + 1))
+		await git(['-C', f.hostADir, 'add', '--', asset])
+		await git(['-C', f.hostADir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'oversized demo artwork'])
+		const result = await runGitSync(opts(f, f.hostADir, 'host-a'))
+		assert.equal(result.outcome, 'blocked', result.message)
+		assert.match(result.message, /oversized PNG asset/)
+		assert.equal((await git(['--git-dir', bare, 'for-each-ref', 'refs/heads'])).trim(), '')
+	} finally {
+		removeGitFixture(root)
+	}
+})
+
 test('a shared repository whose default branch is not main', async () => {
 	const f = await setupBareAndClones({ branch: 'master' })
 	try {
@@ -794,6 +909,49 @@ test('without a git identity, sync commits are made as the device', async () => 
 		removeGitFixture(f.root)
 	}
 })
+
+for (const configured of [false, true]) {
+	test(`rebase keeps the original author with ${configured ? 'a configured' : 'no usable'} Git committer identity`, async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-rebase-identity-demo-'))
+		const saved = Object.entries(process.env).filter(([name]) => /^(GIT_|EMAIL$)/i.test(name))
+		for (const [name] of saved) delete process.env[name]
+		process.env.GIT_CONFIG_NOSYSTEM = '1'
+		let fixture: Fixture | undefined
+		try {
+			const cfg = path.join(root, 'isolated.gitconfig')
+			const text = `[user]\n\tuseConfigOnly = true\n\tname = Fixture User\n${configured ? '\temail = fixture-user@example.invalid\n' : ''}`
+			fs.writeFileSync(cfg, text, 'utf8')
+			process.env.GIT_CONFIG_GLOBAL = cfg
+			const f = await setupBareAndClones()
+			fixture = f
+			const atB = ['-C', f.hostBDir]
+			if (configured) assert.match(await git([...atB, 'var', 'GIT_COMMITTER_IDENT']), /^Fixture User <fixture-user@example\.invalid>/)
+			else await assert.rejects(git([...atB, 'var', 'GIT_COMMITTER_IDENT']))
+			writeFile(f.hostADir, 'bots/alpha/log/remote-demo.md', 'remote fixture\n')
+			assert.equal((await runGitSync(opts(f, f.hostADir, 'host-a', { gitConfigPath: cfg }))).outcome, 'pushed')
+			const local = 'bots/alpha/log/local-demo.md'
+			writeFile(f.hostBDir, local, 'local fixture\n')
+			await git([...atB, 'add', '--', local])
+			await git([...atB, '-c', 'user.email=seed@example.invalid', 'commit', '--author=Original Writer <original@example.invalid>', '-m', 'local fixture'])
+			const before = await git([...atB, 'rev-parse', 'HEAD'])
+			const configBefore = fs.readFileSync(path.join(f.hostBDir, '.git', 'config'))
+			if (!configured) writeFile(f.hostBDir, 'bots/alpha/rules.md', 'unstaged fixture edit\n')
+			const result = await runGitSync(opts(f, f.hostBDir, 'host-b', { gitConfigPath: cfg }))
+			assert.equal(result.outcome, 'pushed', result.message)
+			assert.ok((await git([...atB, 'rev-parse', 'HEAD'])) !== before, 'the local commit was replayed')
+			assert.equal(await git(['--git-dir', f.bare, 'log', '-1', '--format=%an <%ae>%n%cn <%ce>', 'main']),
+				`Original Writer <original@example.invalid>\n${configured ? 'Fixture User <fixture-user@example.invalid>' : 'host-b <host-b@bot-context-sync.invalid>'}`)
+			if (!configured) assert.equal(readText(path.join(f.hostBDir, 'bots/alpha/rules.md')), 'unstaged fixture edit\n')
+			assert.deepEqual(fs.readFileSync(path.join(f.hostBDir, '.git', 'config')), configBefore)
+			assert.equal(fs.readFileSync(cfg, 'utf8'), text)
+		} finally {
+			for (const name of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']) delete process.env[name]
+			for (const [name, value] of saved) process.env[name] = value
+			if (fixture) removeGitFixture(fixture.root)
+			removeGitFixture(root)
+		}
+	})
+}
 
 test('a large batch of changes commits without hitting command-line or output limits', async () => {
 	const f = await setupBareAndClones()

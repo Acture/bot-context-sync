@@ -1,7 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { slugifyHostTag, type DeviceConfig, type RoleDef } from './config.ts'
-import { HOST_FILE, parseHostTagFromText, type BotIdentity, type Ownership, type PairedBot } from './links.ts'
+import { parseHostTagFromText, readHostIdentity, type BotIdentity, type Ownership, type PairedBot } from './links.ts'
 import type { HostTag, MountEntry, RoleGroup, RosterRow, ThisDevice } from './protocol.ts'
 
 export type FleetOptions = {
@@ -257,12 +257,7 @@ export function makeIsExcluded(patterns: readonly string[]): (botName: string) =
 
 /** This device as named by `<orcaRoot>/.host` (tag and description), falling back to the configured tag. */
 export function readThisDevice(orcaRoot: string, configured: HostTag): ThisDevice {
-	let text = ''
-	try {
-		text = fs.readFileSync(path.join(orcaRoot, HOST_FILE), 'utf8')
-	} catch {
-		// unreadable: fall back to settings
-	}
+	const text = readHostIdentity(orcaRoot, true)?.text ?? ''
 	const fromFile = text ? parseHostTagFromText(text) : null
 	if (!fromFile) {
 		return { hostTag: configured, label: '', source: 'settings' }
@@ -341,7 +336,7 @@ export function buildRoster(
 			hostFile: m.hostFileOk ?? m.hostMdLinked,
 			legacyHostFile: m.legacyHostFile ?? false
 		}
-		add(m.role, stateRow(options.hostTag, true, state, null, flag(m.botName, options.hostTag)))
+		add(m.role, { ...stateRow(options.hostTag, true, state, null, flag(m.botName, options.hostTag)), ...(m.avatar ? { avatar: m.avatar } : {}) })
 	}
 	for (const tag of devices) {
 		if (tag === options.hostTag) continue

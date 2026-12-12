@@ -681,7 +681,13 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					})
 				: { written: [], legacyRemoved: [], legacyKept: [], linksRemoved: [], errors: [] }
 			logHostFileChanges(hostRes)
-			const linkState = linkInspector({ orcaRoot, repoDir: cfg.repoDir, ...ownership })
+			const fleet = readFleetFile(cfg.repoDir)
+			const linkState = linkInspector({
+				orcaRoot,
+				repoDir: cfg.repoDir,
+				...ownership,
+				...(active && !gitRunning && !declaring ? { avatars: { logoPath: fleet.fleet?.hosts[cfg.hostTag]?.logo, write: true } } : {})
+			})
 			// Never write into the repository while git may be rebasing it.
 			if (active && options.writeManifest && !cfg.pullOnly && !gitRunning) {
 				try {
@@ -698,7 +704,6 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					orca.log(`host manifest write failed: ${err instanceof Error ? err.message : String(err)}`)
 				}
 			}
-			const fleet = readFleetFile(cfg.repoDir)
 			const roles = buildRoster({
 				hostTag: cfg.hostTag,
 				devices: cfg.devices,
@@ -731,7 +736,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 					...cfg.notes,
 					...linkState.errors,
 					...hostRes.errors,
-					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand; merge it into .host and delete it): ${f}`),
+					...hostRes.legacyKept.map((f) => `HOST.md kept (edited by hand or needed as a fallback): ${f}`),
 					...deployErrors
 				],
 				roles,
@@ -1017,6 +1022,7 @@ export function createWorkerActivator(deps: WorkerDeps = {}): (orca: OrcaWorkerA
 				hostDescription: cfg.hostDescription,
 				pruneStale: cfg.pruneStaleLinks,
 				pullOnly: cfg.pullOnly,
+				logoPath: readFleetFile(cfg.repoDir).fleet?.hosts[cfg.hostTag]?.logo,
 				platform
 			})
 			for (const removed of result.pruned ?? []) {

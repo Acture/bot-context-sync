@@ -7,6 +7,7 @@ import { parseDevices, parseRoles } from './config.ts'
 import { buildRoster, makeOwnerOf, makeOwnership, readThisDevice, writeHostManifest, type HostManifest } from './hosts.ts'
 import {
 	buildHostFileText,
+	directoryLinkType,
 	ensureHostFiles,
 	findHostFile,
 	inspectBotLinks,
@@ -40,6 +41,74 @@ function setup(prefix: string): { root: string; orcaRoot: string; repoDir: strin
 	return { root, orcaRoot, repoDir, bot }
 }
 
+test('new bot host links use junctions on Windows and directory symlinks elsewhere', () => {
+	assert.equal(directoryLinkType('win32'), 'junction')
+	assert.equal(directoryLinkType('darwin'), 'dir')
+	assert.equal(directoryLinkType('linux'), 'dir')
+	const { root, orcaRoot, repoDir, bot } = setup('bot-host-link-demo-')
+	try {
+		const dir = bot('bot-demo', 'Alpha assistant')
+		const unknown = bot('bot-custom', 'Beta assistant')
+		const outside = path.join(root, 'custom-demo')
+		fs.mkdirSync(outside)
+		fs.writeFileSync(path.join(outside, 'identity.md'), 'hostTag: custom-demo\n')
+		fs.symlinkSync(outside, path.join(unknown, '.host'), directoryLinkType(process.platform))
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo', platform: process.platform, roles: ROLES }
+		assert.deepEqual(ensureHostFiles(opts).errors, [])
+		const mounted = path.join(dir, '.host')
+		assert.ok(fs.lstatSync(mounted).isSymbolicLink())
+		assert.ok(fs.statSync(mounted).isDirectory())
+		assert.equal(fs.realpathSync(mounted), fs.realpathSync(path.join(orcaRoot, '.host')))
+		assert.equal(fs.realpathSync(path.join(unknown, '.host')), fs.realpathSync(outside))
+		assert.equal(readHostIdentity(unknown), null)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('migration conflicts leave both the old identity and an unknown backup intact', () => {
+	const { root, orcaRoot, repoDir } = setup('bot-host-conflict-demo-')
+	try {
+		const hidden = path.join(orcaRoot, '.host')
+		const old = 'hostTag: host-demo\n'
+		fs.writeFileSync(hidden, old)
+		fs.writeFileSync(`${hidden}.bot-context-sync-migration`, 'unrecognized')
+		const result = ensureHostFiles({ orcaRoot, repoDir, hostTag: 'host-demo' })
+		assert.match(result.errors.join('\n'), /Unrecognized/)
+		assert.equal(fs.readFileSync(hidden, 'utf8'), old)
+		assert.equal(fs.readFileSync(`${hidden}.bot-context-sync-migration`, 'utf8'), 'unrecognized')
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('legacy files survive interrupted migration and unknown bot mounts stay untouched', () => {
+	const { root, orcaRoot, repoDir, bot } = setup('bot-host-recovery-')
+	try {
+		const managed = bot('bot-demo', 'Alpha assistant@host-demo')
+		const unknown = bot('bot-custom', 'Beta assistant@host-demo')
+		const host = path.join(orcaRoot, '.host')
+		const old = buildHostFileText('host-demo', 'Example machine').replace(/\n/g, '\r\n')
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo', platform: process.platform }
+		fs.writeFileSync(host, old)
+		if (process.platform !== 'win32') fs.symlinkSync(host, path.join(managed, '.host'), 'file')
+		fs.mkdirSync(path.join(unknown, '.host'))
+		fs.writeFileSync(path.join(unknown, '.host', 'note.md'), 'keep this')
+		fs.linkSync(host, `${host}.bot-context-sync-migration`)
+		fs.unlinkSync(host)
+		fs.mkdirSync(host)
+		assert.equal(readHostIdentity(orcaRoot)?.text, old)
+		assert.deepEqual(ensureHostFiles(opts).errors, [])
+		assert.equal(fs.readFileSync(path.join(host, 'identity.md'), 'utf8'), old)
+		assert.equal(readHostIdentity(managed)?.text, old)
+		assert.equal(fs.readFileSync(path.join(unknown, '.host', 'note.md'), 'utf8'), 'keep this')
+		assert.equal(fs.existsSync(path.join(unknown, '.host', 'identity.md')), false)
+		assert.deepEqual(ensureHostFiles(opts).written, [])
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('mount writes .host and removes only plugin-created legacy HOST.md files', () => {
 	const { root, orcaRoot, repoDir, bot } = setup('bot-host-file-')
 	try {
@@ -47,11 +116,8 @@ test('mount writes .host and removes only plugin-created legacy HOST.md files', 
 		const delta = bot('bot-1', 'Delta builder@host-b')
 		const gamma = bot('bot-2', 'Gamma writer@host-b')
 
-		// Early versions wrote these as plain files on Windows: first mount with the old layout.
-		const first = mountBotLinks({ orcaRoot, repoDir, hostTag: 'host-c', platform: 'win32', roles: ROLES })
-		assert.deepEqual(first.errors, [])
-		const oldText = fs.readFileSync(path.join(orcaRoot, '.host'), 'utf8')
-		assert.match(oldText, /`host-c`/)
+		const oldText = buildHostFileText('host-b', 'Example device')
+		for (const dir of [orcaRoot, alpha, delta]) fs.writeFileSync(path.join(dir, '.host'), oldText)
 		// Simulate the old plugin output: HOST.md with exactly the generated text (CRLF allowed),
 		// written for a different host tag than the current one.
 		fs.writeFileSync(path.join(orcaRoot, 'HOST.md'), oldText, 'utf8')
@@ -63,7 +129,7 @@ test('mount writes .host and removes only plugin-created legacy HOST.md files', 
 		const res = mountBotLinks({ orcaRoot, repoDir, hostTag: 'host-b', platform: 'win32', roles: ROLES })
 		assert.deepEqual(res.errors, [])
 		for (const dir of [orcaRoot, alpha, delta, gamma]) {
-			assert.match(fs.readFileSync(path.join(dir, '.host'), 'utf8'), /`host-b`/, dir)
+			assert.match(fs.readFileSync(path.join(dir, '.host', 'identity.md'), 'utf8'), /`host-b`/, dir)
 		}
 		assert.equal(fs.existsSync(path.join(orcaRoot, 'HOST.md')), false)
 		assert.equal(fs.existsSync(path.join(alpha, 'HOST.md')), false)
@@ -74,6 +140,59 @@ test('mount writes .host and removes only plugin-created legacy HOST.md files', 
 			['HOST.md', 'bots/bot-1/HOST.md', 'bots/bot-11/HOST.md']
 		)
 		assert.ok(res.mounted.every((m) => m.hostMdLinked))
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('a stale generated bot identity keeps its bytes but cannot select a different host', async () => {
+	const { root, orcaRoot, repoDir, bot } = setup('host-authority-demo-')
+	try {
+		const dir = bot('bot-demo', 'Alpha assistant')
+		const old = buildHostFileText('host-previous', 'Example previous device')
+		const legacy = path.join(dir, 'HOST.md')
+		fs.writeFileSync(path.join(dir, '.host'), old)
+		fs.writeFileSync(legacy, buildHostFileText('host-demo'))
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo' }
+		assert.deepEqual(ensureHostFiles(opts).errors, [])
+		assert.deepEqual(ensureHostFiles(opts).written, [])
+		assert.equal(fs.readFileSync(path.join(dir, '.host', 'identity.md'), 'utf8'), old)
+		assert.ok(fs.existsSync(legacy))
+		assert.equal(findHostFile(dir), path.join(orcaRoot, '.host', 'identity.md'))
+		assert.equal(parseHostTagFromText(readHostIdentity(dir, true)?.text ?? ''), 'host-demo')
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		const state = inspectBotLinks(opts)
+		assert.equal(state.mounts[0]?.hostFileOk, false)
+		assert.match(state.errors.join('\n'), /host-previous.*host-demo/)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('a tagless note does not displace or delete the only usable legacy identity', async () => {
+	const { root, orcaRoot, repoDir, bot } = setup('host-note-demo-')
+	try {
+		const dir = bot('bot-demo', 'Alpha assistant')
+		const note = path.join(dir, '.host')
+		const legacy = path.join(dir, 'HOST.md')
+		fs.writeFileSync(note, 'example note')
+		fs.writeFileSync(legacy, buildHostFileText('host-demo', 'Legacy example'))
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo' }
+		ensureHostFiles(opts)
+		assert.equal(fs.readFileSync(note, 'utf8'), 'example note')
+		assert.ok(fs.existsSync(legacy))
+		assert.equal(readHostIdentity(dir, true)?.path, legacy)
+		assert.equal(inspectBotLinks(opts).mounts[0]?.hostFileOk, false)
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		fs.unlinkSync(legacy)
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-demo')
+		if (process.platform !== 'win32') {
+			const rootLegacy = path.join(orcaRoot, 'HOST.md')
+			fs.writeFileSync(rootLegacy, buildHostFileText('host-demo'))
+			fs.symlinkSync(rootLegacy, legacy, 'file')
+			ensureHostFiles(opts)
+			assert.ok(fs.existsSync(legacy), 'root cleanup must not strand a retained bot legacy link')
+		}
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
@@ -93,6 +212,13 @@ test('read .host first and fall back to legacy HOST.md', () => {
 		fs.writeFileSync(path.join(dir, '.host'), 'hidden\n', 'utf8')
 		assert.equal(path.basename(findHostFile(dir) ?? ''), '.host')
 		assert.equal(readHostIdentity(dir)?.text, 'hidden\n')
+		fs.unlinkSync(path.join(dir, '.host'))
+		fs.mkdirSync(path.join(dir, '.host'))
+		const modern = path.join(dir, '.host', 'identity.md')
+		fs.writeFileSync(modern, 'not a valid identity\n')
+		assert.equal(readHostIdentity(dir)?.text, 'legacy\n')
+		fs.writeFileSync(modern, 'hostTag: host-demo\n')
+		assert.equal(findHostFile(dir), modern)
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
@@ -100,7 +226,7 @@ test('read .host first and fall back to legacy HOST.md', () => {
 
 test('posix: .host is a symlink to ~/.orca/.host and plugin HOST.md symlinks are removed', () => {
 	if (process.platform === 'win32') {
-		return // File symlinks need extra privileges on Windows; the plugin writes plain files there.
+		return // The legacy POSIX setup in this fixture used file symlinks.
 	}
 	const { root, orcaRoot, repoDir, bot } = setup('bot-host-posix-')
 	try {
@@ -147,10 +273,48 @@ function callGetHostIdentity(cwd: string, home: string): Promise<{ hostTag: stri
 	})
 }
 
+test('legacy identity readers only follow recognized old file links', async () => {
+	if (process.platform === 'win32') return // The old file symlinks were POSIX-only.
+	const { root, orcaRoot, bot } = setup('host-legacy-link-demo-')
+	try {
+		const dir = bot('bot', 'Alpha')
+		const legacy = path.join(dir, 'HOST.md')
+		const unrelated = path.join(root, 'example-note.md')
+		const known = path.join(orcaRoot, 'HOST.md')
+		const note = 'Legacy example text.\n'
+		fs.writeFileSync(unrelated, note)
+		fs.symlinkSync(unrelated, legacy, 'file')
+		const missing = await callGetHostIdentity(dir, root)
+		assert.equal(missing.hostIdentity, null)
+		assert.equal(readHostIdentity(dir), null)
+
+		fs.unlinkSync(legacy)
+		fs.writeFileSync(known, note)
+		fs.symlinkSync(known, legacy, 'file')
+		const recognized = await callGetHostIdentity(dir, root)
+		assert.equal(recognized.hostIdentity, note)
+		assert.equal(recognized.hostTag, missing.hostTag)
+		assert.equal(readHostIdentity(dir)?.text, note)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('MCP get_host_identity reads .host before HOST.md', async () => {
 	const { root, orcaRoot, bot } = setup('bot-host-mcp-')
 	try {
 		const dir = bot('bot', 'Alpha assistant@host-c')
+		const withoutIdentity = await callGetHostIdentity(dir, root)
+		const taglessText = 'Hand-written host-demo note, not a device tag.\n'
+		fs.writeFileSync(path.join(dir, 'HOST.md'), taglessText)
+		const tagless = await callGetHostIdentity(dir, root)
+		assert.equal(tagless.hostTag, withoutIdentity.hostTag)
+		assert.equal(tagless.hostIdentity, taglessText)
+		assert.equal(path.basename(tagless.hostFile ?? ''), 'HOST.md')
+
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-a'))
+		assert.equal((await callGetHostIdentity(dir, root)).hostTag, 'host-a')
+		fs.unlinkSync(path.join(orcaRoot, '.host'))
 		fs.writeFileSync(path.join(dir, 'HOST.md'), '- 主机标识：`host-d`（legacy）\n', 'utf8')
 		const legacy = await callGetHostIdentity(dir, root)
 		assert.equal(legacy.hostTag, 'host-d')
@@ -168,11 +332,19 @@ test('MCP get_host_identity reads .host before HOST.md', async () => {
 		assert.equal(fromRoot.hostTag, 'host-a')
 		assert.equal(path.resolve(fromRoot.hostFile ?? ''), path.join(orcaRoot, '.host'))
 
-		// Current text: the device line comes first.
+		// On the same device, the bot's valid text still takes precedence.
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-b'), 'utf8')
 		fs.writeFileSync(path.join(dir, '.host'), buildHostFileText('host-b', 'GPU desktop'), 'utf8')
 		const current = await callGetHostIdentity(dir, root)
 		assert.equal(current.hostTag, 'host-b')
 		assert.match(current.hostIdentity ?? '', /^当前设备：host-b（GPU desktop）/)
+		fs.unlinkSync(path.join(dir, '.host'))
+		fs.mkdirSync(path.join(dir, '.host'))
+		fs.writeFileSync(path.join(orcaRoot, '.host'), buildHostFileText('host-demo'))
+		fs.writeFileSync(path.join(dir, '.host', 'identity.md'), buildHostFileText('host-demo'))
+		const modern = await callGetHostIdentity(dir, root)
+		assert.equal(modern.hostTag, 'host-demo')
+		assert.equal(path.basename(modern.hostFile ?? ''), 'identity.md')
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
 	}
@@ -210,7 +382,7 @@ test('auto-migration: .host everywhere, generated HOST.md removed, edited one ke
 			bot('bot-6', 'Delta builder@host-b')
 		]
 		for (const dir of dirs) fs.writeFileSync(path.join(dir, 'HOST.md'), OLD_HOST_MD, 'utf8')
-		fs.writeFileSync(path.join(dirs[3], '.host'), OLD_HOST_MD, 'utf8') // old-text .host is refreshed
+		fs.writeFileSync(path.join(dirs[3], '.host'), OLD_HOST_MD, 'utf8') // old-text .host survives byte-for-byte
 		const edited = bot('bot-7', 'Gamma writer@host-b')
 		fs.writeFileSync(path.join(edited, 'HOST.md'), `${OLD_HOST_MD}- my own note\n`, 'utf8')
 		const plain = bot('b', 'Sigma critic') // no role, no identity file: left alone
@@ -220,7 +392,7 @@ test('auto-migration: .host everywhere, generated HOST.md removed, edited one ke
 		assert.deepEqual(first.errors, [])
 		const expected = buildHostFileText('host-b', 'Desktop')
 		for (const dir of [orcaRoot, ...dirs, edited]) {
-			assert.equal(fs.readFileSync(path.join(dir, '.host'), 'utf8'), expected, dir)
+			assert.equal(fs.readFileSync(path.join(dir, '.host', 'identity.md'), 'utf8'), dir === dirs[3] ? OLD_HOST_MD : expected, dir)
 		}
 		for (const dir of [orcaRoot, ...dirs]) {
 			assert.equal(fs.existsSync(path.join(dir, 'HOST.md')), false, dir)

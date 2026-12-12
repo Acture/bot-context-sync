@@ -10,13 +10,15 @@ import {
 	type PluginConfig,
 	type RoleDef
 } from './config.ts'
-import { HOST_FILE, LEGACY_HOST_FILE, parseHostTagFromText } from './links.ts'
+import { parseHostTagFromText, readHostIdentity } from './links.ts'
 import type { HostTag, TargetHost } from './protocol.ts'
 
 /** Per-device entry of `fleet.json`, keyed by device tag. */
 export type FleetHost = {
 	rootLedgers?: string[]
 	hostDescription?: string
+	/** Untrusted registry value, validated at the shared-clone read boundary. */
+	logo?: unknown
 	pullOnly?: boolean
 	excludeBots?: string[]
 }
@@ -75,9 +77,12 @@ export function parseFleet(text: string): { fleet: FleetFile | null; error: stri
 		for (const [tag, value] of Object.entries(obj.hosts as Record<string, unknown>)) {
 			if (!value || typeof value !== 'object') continue
 			const h = value as Record<string, unknown>
-			hosts[slugifyHostTag(tag)] = {
+			const key = slugifyHostTag(tag)
+			const logo = tag === key ? h.logo : hosts[key]?.logo
+			hosts[key] = {
 				rootLedgers: stringList(h.rootLedgers),
 				hostDescription: typeof h.hostDescription === 'string' ? h.hostDescription.trim() : undefined,
+				...(logo !== undefined ? { logo } : {}),
 				pullOnly: typeof h.pullOnly === 'boolean' ? h.pullOnly : undefined,
 				excludeBots: stringList(h.excludeBots)
 			}
@@ -127,15 +132,8 @@ export function readCloneOrigin(repoDir: string): string | null {
 
 /** Tag an earlier version recorded in `<orcaRoot>/.host` (or legacy `HOST.md`), if any. */
 export function readRecordedHostTag(orcaRoot: string): HostTag | null {
-	for (const name of [HOST_FILE, LEGACY_HOST_FILE]) {
-		try {
-			const tag = parseHostTagFromText(fs.readFileSync(path.join(orcaRoot, name), 'utf8'))
-			if (tag) return tag
-		} catch {
-			// missing: try the next one
-		}
-	}
-	return null
+	const identity = readHostIdentity(orcaRoot, true)
+	return identity ? parseHostTagFromText(identity.text) : null
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')

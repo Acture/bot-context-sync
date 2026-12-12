@@ -8,6 +8,8 @@ import { syncDeclaration } from './declaration-git.ts'
 import { heartbeatTransaction, type HeartbeatRequest } from './heartbeat-git.ts'
 import { removeWithRetry, type CleanupDeps } from './git-cleanup.ts'
 import { excludedHost } from './failover.ts'
+import { AVATAR_STATE_FILE, validateSharedAvatarAsset } from './avatar-files.ts'
+import { decodePng, MAX_PNG_BYTES } from './avatar-png.ts'
 import type { Declaration, HostTag, SyncOutcome } from './protocol.ts'
 
 export type SyncOptions = {
@@ -30,20 +32,70 @@ export type SyncOptions = {
 
 export type PushScopeDecision = 'push' | 'unsafe-name' | 'out-of-scope'
 
+function sharedAvatarAsset(file: string): boolean {
+	return /^bots\/[^/]+\/avatar\.png$/.test(file) || /^hosts\/logos\/[^/]+\.png$/.test(file)
+}
+
+function localIdentityOrAvatar(file: string): boolean {
+	return file.split('/').some((part) => {
+		const name = part.toLowerCase()
+		return name === '.host' || name === 'host.md' || name.startsWith('.host.bot-context-sync-') || name === AVATAR_STATE_FILE ||
+			name.startsWith(`${AVATAR_STATE_FILE}.tmp-`) || name.startsWith('avatar.png.tmp-') ||
+			(name === 'avatar.png' && !sharedAvatarAsset(file))
+	})
+}
+
+async function outboundAssetProblem(git: Git, range: string): Promise<string | null> {
+	const budget = 32 * 1024 * 1024
+	const checked = new Set<string>()
+	let remaining = budget
+	try {
+		const { stdout } = await git(['--no-replace-objects', 'log', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '--format=', '-z', range], { maxBuffer: MAX_PNG_BYTES })
+		const fields = stdout.split('\0')
+		for (let i = 0; i < fields.length - 1; i += 2) {
+			const record = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]{40}(?:[0-9a-f]{24})?) ([A-Z])$/.exec(fields[i].trim())
+			const file = fields[i + 1]
+			if (!record || !file) return 'Cannot verify paths in outgoing commits'
+			if (localIdentityOrAvatar(file)) return 'Local host identity or avatar files are in commit history'
+			if (!sharedAvatarAsset(file)) continue
+			const [, mode, oid, status] = record
+			if (mode === '000000' && status === 'D' && /^0+$/.test(oid)) continue
+			if (windowsPathProblem(file) || !/^100(?:644|755)$/.test(mode)) return `Unsafe path or mode for PNG asset ${file}`
+			if (checked.has(oid)) continue
+			if (checked.size >= 64 || remaining <= 0) return 'Too many PNG assets or bytes to verify in one sync'
+			try {
+				const { stdout: blob } = await git(['--no-replace-objects', 'cat-file', 'blob', oid], {
+					encoding: 'latin1', maxBuffer: Math.min(remaining, MAX_PNG_BYTES)
+				})
+				remaining -= blob.length
+				decodePng(Uint8Array.from(blob, (byte) => byte.charCodeAt(0)))
+			} catch {
+				return `Invalid or oversized PNG asset ${file}`
+			}
+			checked.add(oid)
+		}
+		return null
+	} catch {
+		return 'Cannot verify outgoing commit history within the sync limits'
+	}
+}
+
 /**
  * Whether a repo-relative path (forward slashes) is recent task context this host pushes:
- * `bots/<role>/log/**`, `bots/<role>/memory.<host>.md`, the host's root-level ledger files, and the
- * host's own bot manifest `hosts/<host>.json`. Everything else (rules, skills, roster,
+ * `bots/<role>/log/**`, `bots/<role>/memory.<host>.md`, the host's root-level ledgers and manifest,
+ * `bots/<role>/avatar.png` and `hosts/logos/*.png`. Everything else (rules, skills, roster,
  * README, other hosts' memory) is pull-only. A path in that scope with a name Windows cannot check
  * out is `unsafe-name`: never pushed (it would stop every Windows device from syncing), reported.
  */
 export function pushScopeDecision(file: string, hostTag: HostTag, rootLedgers: readonly string[]): PushScopeDecision {
 	const parts = file.split('/')
-	if (parts.some((p) => p === '' || p === '.' || p === '..')) {
+	if (localIdentityOrAvatar(file) || parts.some((p) => p === '' || p === '.' || p === '..')) {
 		return 'out-of-scope'
 	}
 	let inScope: boolean
-	if (parts.length === 1) {
+	if (sharedAvatarAsset(file)) {
+		inScope = true
+	} else if (parts.length === 1) {
 		inScope = rootLedgers.includes(parts[0])
 	} else if (parts[0] === 'hosts') {
 		inScope = parts.length === 2 && parts[1] === `${hostTag}.json`
@@ -253,7 +305,7 @@ export function describeGitError(err: unknown, timeoutMs?: number): string {
 	return redactCredentials(parts.join('\n'))
 }
 
-type RunOptions = { timeout?: number; maxBuffer?: number; input?: string }
+type RunOptions = { timeout?: number; maxBuffer?: number; input?: string; encoding?: 'latin1' }
 type GitOutput = { stdout: string; stderr: string }
 
 function runGit(gitBinary: string, args: readonly string[], env: NodeJS.ProcessEnv, opts: RunOptions = {}): Promise<GitOutput> {
@@ -262,7 +314,7 @@ function runGit(gitBinary: string, args: readonly string[], env: NodeJS.ProcessE
 		const child = execFile(
 			gitBinary,
 			args,
-			{ env, timeout: timeoutMs, maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024, windowsHide: true },
+			{ env, timeout: timeoutMs, maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024, windowsHide: true, encoding: opts.encoding ?? 'utf8' },
 			(error, stdout, stderr) => {
 				if (error) {
 					Object.assign(error, { stdout, stderr, timeoutMs })
@@ -754,6 +806,17 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 
 	const skip = { prefix: [] as string[], skipped: [] as string[] }
 	const git = repoGit(gitBinary, repoDir, env, skip)
+	const syncCommitIdentity = async (): Promise<string[]> => {
+		try {
+			await git(['var', 'GIT_COMMITTER_IDENT'])
+			return []
+		} catch {
+			const email = `${options.hostTag}@bot-context-sync.invalid`
+			const note = `git has no user.name/user.email on this computer; sync commits are made as "${options.hostTag} <${email}>"`
+			if (!notes.includes(note)) notes.push(note)
+			return ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${email}`]
+		}
+	}
 	const headSha = (): Promise<string | null> =>
 		git(['rev-parse', '--short', 'HEAD']).then(
 			(r) => r.stdout.trim() || null,
@@ -931,6 +994,14 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const file = entry.slice(3)
 					const decision = pushScopeDecision(file, options.hostTag, rootLedgers)
 					if (decision === 'push') {
+						if (sharedAvatarAsset(file)) {
+							try {
+								validateSharedAvatarAsset(repoDir, file)
+							} catch {
+								warnings.push(`Not pushed: invalid or unsafe PNG asset ${file}`)
+								continue
+							}
+						}
 						inScope.push(file)
 					} else if (decision === 'unsafe-name') {
 						unsafe.push(file)
@@ -973,15 +1044,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 						staged = staged.filter((f) => !blockedSet.has(f))
 					}
 					if (staged.length > 0) {
-						const identity = await git(['var', 'GIT_COMMITTER_IDENT']).then(
-							() => [] as string[],
-							() => {
-								notes.push(
-									`git has no user.name/user.email on this computer; sync commits are made as "${options.hostTag} <${options.hostTag}@bot-context-sync.invalid>"`
-								)
-								return ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${options.hostTag}@bot-context-sync.invalid`]
-							}
-						)
+						const identity = await syncCommitIdentity()
 						// `--only`: commit exactly these paths, even if something else was staged by hand.
 						await git([
 							...identity,
@@ -1062,8 +1125,12 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 				return finish('synced', 'The shared repository is empty (pull-only: nothing pushed)', await headSha())
 			}
 			const branch = current || 'main'
+			const tip = (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).stdout.trim()
+			const problem = await outboundAssetProblem(git, tip)
+			if (problem) return finish('blocked', `Not pushed: ${problem}`, await headSha())
 			try {
-				await git(['push', '-u', 'origin', `HEAD:refs/heads/${branch}`], { timeout: GIT_TIMEOUTS.network })
+				await git(['push', 'origin', `${tip}:refs/heads/${branch}`], { timeout: GIT_TIMEOUTS.network })
+				if (current) await git(['branch', `--set-upstream-to=origin/${branch}`, current]).catch(() => undefined)
 			} catch (err) {
 				const offline = isNetworkFailure(err)
 				return finish(
@@ -1178,8 +1245,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 				pulledRemote = true
 			} else {
 				const beforeSha = (await git(['rev-parse', 'HEAD'])).stdout.trim()
+				const identity = await syncCommitIdentity()
 				try {
-					await git(['-c', 'commit.gpgsign=false', 'rebase', '--autostash', upstream])
+					await git([...identity, '-c', 'commit.gpgsign=false', 'rebase', '--autostash', upstream])
 					pulledRemote = true
 				} catch (rebaseErr) {
 					const conflictSet = new Set(await nameList(git, ['diff', '--name-only', '--diff-filter=U']).catch(() => [] as string[]))
@@ -1193,6 +1261,9 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const ts = formatCompactStamp(new Date())
 
 					await git(['rebase', '--abort']).catch(() => undefined)
+					if ([...conflictSet].some(sharedAvatarAsset) || localFiles.some(localIdentityOrAvatar)) {
+						return finish('error', 'Avatar asset conflict or local identity file in commit history; local commits kept for manual resolution', await headSha())
+					}
 					// `reset --hard` deletes untracked files where an incoming file goes (a file held back by the
 					// secret check, say). Stop instead; nothing has been reset yet.
 					const untracked = await nameList(git, ['ls-files', '--others'])
@@ -1212,7 +1283,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					const { stdout: dirtyTracked } = await git(['status', '--porcelain', '--untracked-files=no'])
 					const preserved = dirtyTracked.trim().length > 0
 					if (preserved) {
-						await git(['stash', 'push', '-m', `bot-sync-preserve-${ts}`])
+						await git([...identity, 'stash', 'push', '-m', `bot-sync-preserve-${ts}`])
 					}
 					await git(['reset', '--hard', upstream])
 
@@ -1248,10 +1319,6 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 							recoveredSet.has(f)
 						)
 						if (stagedRecovered.length > 0) {
-							const identity = await git(['var', 'GIT_COMMITTER_IDENT']).then(
-								() => [] as string[],
-								() => ['-c', `user.name=${options.hostTag}`, '-c', `user.email=${options.hostTag}@bot-context-sync.invalid`]
-							)
 							await git([
 								...identity,
 								'-c',
@@ -1278,11 +1345,15 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 		// ---- push -------------------------------------------------------------------------------------
 		let pushedRemote = false
 		if (!options.pullOnly) {
-			const ahead = Number.parseInt((await git(['rev-list', '--count', `${upstream}..HEAD`])).stdout.trim(), 10) || 0
+			const tip = (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).stdout.trim()
+			const range = `${upstream}..${tip}`
+			const ahead = Number.parseInt((await git(['rev-list', '--count', range])).stdout.trim(), 10) || 0
 			if (ahead > 0) {
+				const problem = await outboundAssetProblem(git, range)
+				if (problem) return finish('blocked', `Not pushed: ${problem}`, await headSha())
 				if (skip.prefix.length > 0) {
 					const skippedSet = new Set(skip.skipped)
-					const deleted = (await nameList(git, ['diff', '--name-only', '--no-renames', '--diff-filter=D', upstream, 'HEAD'])).filter((f) =>
+					const deleted = (await nameList(git, ['diff', '--name-only', '--no-renames', '--diff-filter=D', upstream, tip])).filter((f) =>
 						skippedSet.has(f)
 					)
 					if (deleted.length > 0) {
@@ -1294,7 +1365,7 @@ async function performGitSync(options: SyncOptions): Promise<SyncResult> {
 					}
 				}
 				try {
-					await git(['push', 'origin', `HEAD:refs/heads/${branch}`], { timeout: GIT_TIMEOUTS.network })
+					await git(['push', 'origin', `${tip}:refs/heads/${branch}`], { timeout: GIT_TIMEOUTS.network })
 					pushedRemote = true
 				} catch (err) {
 					const offline = isNetworkFailure(err)

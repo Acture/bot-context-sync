@@ -42,30 +42,71 @@ function slugifyHostTag(text) {
 	return slug || 'host'
 }
 /** Keep in step with orca-plugin.json "version" (a test checks it). The stable copy has no manifest to read. */
-const SERVER_VERSION = '0.0.3'
+const SERVER_VERSION = '0.0.4'
 
-/**
- * Find the host identity file: `.host` before legacy `HOST.md`, first in the bot's
- * working directory, then in ~/.orca. Returns { path, text, hostTag } or null.
- */
-function readHostIdentity(dirs = [process.cwd(), path.join(os.homedir(), '.orca')]) {
-	for (const dir of dirs) {
-		for (const name of ['.host', 'HOST.md']) {
-			const file = path.join(dir, name)
-			let text
-			try {
-				text = fs.readFileSync(file, 'utf8')
-			} catch {
-				continue
+// The stable MCP copy runs standalone; keep the layout in sync with links.ts.
+function readHostIdentity() {
+	const cwd = process.cwd()
+	const home = path.join(os.homedir(), '.orca')
+	const botRoot = profileRootForBot(cwd)
+	const local = readLocalHostIdentity(cwd)
+	const authority = botRoot ? readLocalHostIdentity(botRoot) : null
+	if (authority?.hostTag && authority.hostTag !== local?.hostTag) return authority
+	if (local?.hostTag) return local
+	const installed = cwd === home || botRoot === home ? null : readLocalHostIdentity(home)
+	return installed?.hostTag ? installed : local ?? authority ?? installed
+}
+
+function profileRootForBot(dir) {
+	const parent = path.basename(path.dirname(dir))
+	return (process.platform === 'win32' ? parent.toLowerCase() : parent) === 'bots' ? path.resolve(dir, '..', '..') : null
+}
+
+function readProfileIdentityLink(file, profile, names) {
+	if (!profile) return null
+	try {
+		const raw = fs.readlinkSync(file).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+		const target = path.resolve(path.dirname(file), raw)
+		const root = fs.realpathSync.native(profile)
+		const normalized = path.join(fs.realpathSync.native(path.dirname(target)), path.basename(target))
+		return names.map((name) => path.join(root, name)).find((candidate) => !path.relative(candidate, normalized)) ?? null
+	} catch {
+		return null
+	}
+}
+
+function readLocalHostIdentity(dir) {
+	const hidden = path.join(dir, '.host')
+	const identity = path.join(hidden, 'identity.md')
+	const legacy = path.join(dir, 'HOST.md')
+	const profile = profileRootForBot(dir)
+	const actual = readProfileIdentityLink(hidden, profile, ['.host']) ?? hidden
+	let fallback = null
+	for (const file of [identity, hidden, path.join(path.dirname(actual), '.host.bot-context-sync-migration'), legacy]) {
+		try {
+			if (file === identity) {
+				const stat = fs.lstatSync(actual)
+				const parent = fs.realpathSync.native(path.dirname(actual))
+				if (!stat.isDirectory() || stat.dev !== fs.statSync(parent).dev || path.relative(path.join(parent, '.host'), fs.realpathSync.native(actual))) continue
 			}
-			// Current files: `hostTag: <tag>` / `当前设备：<tag>` header; older files: `主机标识：`<tag>``.
-			const candidates = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
-				.map((re) => re.exec(text.trimStart())?.[1])
-				.filter((tag) => tag && HOST_TAG.test(tag))
-			return { path: file, text, hostTag: candidates[0] ?? null }
+			let source = file === hidden ? actual : file
+			if (file === legacy && fs.lstatSync(legacy).isSymbolicLink()) {
+				source = readProfileIdentityLink(legacy, profile, ['HOST.md', '.host'])
+				if (!source) continue
+			}
+			if (!fs.lstatSync(source).isFile()) continue
+			const parent = fs.realpathSync.native(path.dirname(source))
+			if (path.relative(path.join(parent, path.basename(source)), fs.realpathSync.native(source))) continue
+			const text = fs.readFileSync(source, 'utf8')
+			const hostTag = [/^hostTag:\s*([a-z0-9-]+)\s*$/m, /^当前设备：\s*([a-z0-9-]+)/m, /主机标识：`([a-z0-9-]+)`/]
+				.map((re) => re.exec(text.trimStart())?.[1]).find((tag) => tag && HOST_TAG.test(tag)) ?? null
+			if (hostTag) return { path: file, text, hostTag }
+			if (file === legacy || file === hidden) fallback ??= { path: file, text, hostTag: null }
+		} catch {
+			// Try the compatible layout when a file is missing or unreadable.
 		}
 	}
-	return null
+	return fallback
 }
 
 function resolveHostTag() {
@@ -328,7 +369,7 @@ const TOOLS = [
 	},
 	{
 		name: 'get_host_identity',
-		description: 'Return the current host tag, the host identity file (.host, falling back to legacy HOST.md) and its text, the shared-sync repo directory, the pullOnly flag, the role folders in the repo, and the host-owned write paths.',
+		description: 'Return the current host tag, the host identity file (.host/identity.md, falling back to .host or legacy HOST.md) and its text, the shared-sync repo directory, the pullOnly flag, the role folders in the repo, and the host-owned write paths.',
 		inputSchema: { type: 'object', properties: {}, additionalProperties: false }
 	},
 	{

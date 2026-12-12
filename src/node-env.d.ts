@@ -60,19 +60,29 @@ declare module 'node:path' {
 
 declare module 'node:fs' {
 	export function realpathSync(p: string): string
+	export namespace realpathSync {
+		export function native(p: string): string
+	}
 	export type Dirent = {
 		readonly name: string
 		isDirectory(): boolean
 	}
 	export type Stats = {
 		readonly mtimeMs: number
+		readonly ctimeMs: number
+		readonly size: number
+		readonly dev: number
+		readonly ino: number
 		isSymbolicLink(): boolean
 		isFile(): boolean
 		isDirectory(): boolean
 	}
 	export function openSync(p: string, flags: string): number
+	export function fstatSync(fd: number): Stats
+	export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number
 	export function closeSync(fd: number): void
 	export function chmodSync(p: string, mode: number): void
+	export function utimesSync(p: string, atime: number, mtime: number): void
 	export namespace symlink {
 		export type Type = 'dir' | 'file' | 'junction'
 	}
@@ -80,7 +90,6 @@ declare module 'node:fs' {
 	export function lstatSync(p: string): Stats
 	export function statSync(p: string): Stats
 	export function readlinkSync(p: string): string
-	export function realpathSync(p: string): string
 	export function symlinkSync(target: string, p: string, type?: symlink.Type): void
 	export function unlinkSync(p: string): void
 	export function linkSync(oldPath: string, newPath: string): void
@@ -104,6 +113,7 @@ declare module 'node:child_process' {
 		env?: NodeJS.ProcessEnv
 		timeout?: number
 		maxBuffer?: number
+		encoding?: 'latin1' | 'utf8'
 		windowsHide?: boolean
 		/** Run through the platform shell (tests check how a shell reads a command line). */
 		shell?: boolean | string
@@ -121,11 +131,19 @@ declare module 'node:child_process' {
 
 declare module 'node:crypto' {
 	export interface Hash {
-		update(data: string): Hash
+		update(data: string | Uint8Array): Hash
 		digest(encoding: 'hex'): string
 	}
 	export function createHash(algorithm: 'sha256'): Hash
 	export function randomUUID(): string
+}
+
+declare module 'node:zlib' {
+	export function deflateSync(buffer: Uint8Array): Uint8Array
+	export function inflateSync(buffer: Uint8Array, options: { maxOutputLength: number; info: true }): {
+		buffer: Uint8Array
+		engine: { bytesWritten: number }
+	}
 }
 
 declare module 'node:util' {

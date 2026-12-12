@@ -136,13 +136,65 @@ test('mount only touches current role bots; prune removes stale links but never 
 	}
 })
 
+test('explicit repair replaces an old deleted role target but keeps foreign dangling links', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'links-repair-demo-'))
+	try {
+		const orcaRoot = path.join(root, 'profile')
+		const repoDir = path.join(root, 'clone')
+		const roles = path.join(repoDir, 'bots')
+		const old = path.join(roles, 'alpha')
+		const next = path.join(roles, 'beta')
+		const outside = path.join(root, 'outside')
+		for (const dir of [path.join(repoDir, '.git'), old, next, outside]) fs.mkdirSync(dir, { recursive: true })
+		const localLink = path.join(writeBot(orcaRoot, 'local', 'Beta'), 'shared')
+		const foreignLink = path.join(writeBot(orcaRoot, 'foreign', 'Beta'), 'shared')
+		makeLink(old, localLink)
+		makeLink(outside, foreignLink)
+		fs.rmdirSync(old)
+		fs.rmdirSync(outside)
+		const options = { orcaRoot, repoDir, hostTag: 'host-demo', roles: ROLES }
+		assert.equal(inspectBotLinks(options).mounts.every((entry) => !entry.sharedLinked), true)
+		assert.equal(mountBotLinks(options).errors.length, 1)
+		assert.equal(fs.realpathSync(localLink), fs.realpathSync(next))
+		assert.ok(fs.lstatSync(foreignLink).isSymbolicLink())
+		assert.equal(fs.existsSync(foreignLink), false)
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
+test('stale cleanup never mutates a bot directory overlapping the clone or a dangling link', () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'links-boundary-demo-'))
+	try {
+		const orcaRoot = path.join(root, 'profile-demo')
+		const repoDir = path.join(orcaRoot, 'bots', 'clone-demo')
+		const linked = path.join(repoDir, 'shared')
+		const dangling = path.join(orcaRoot, 'bots', 'gone', 'shared')
+		const target = path.join(repoDir, 'bots', 'lumen')
+		for (const dir of [target, path.join(repoDir, '.git'), path.dirname(dangling)]) fs.mkdirSync(dir, { recursive: true })
+		const kind = process.platform === 'win32' ? 'junction' : 'dir'
+		fs.symlinkSync(target, linked, kind)
+		const retired = path.join(repoDir, 'bots', 'retired-demo')
+		fs.mkdirSync(retired)
+		fs.symlinkSync(retired, dangling, kind)
+		fs.rmdirSync(retired)
+		const opts = { orcaRoot, repoDir, hostTag: 'host-demo' }
+		assert.deepEqual(pruneStaleLinks(opts).removed, [])
+		assert.deepEqual(mountBotLinks({ ...opts, pruneStale: true }).pruned, [])
+		assert.ok(fs.lstatSync(linked).isSymbolicLink())
+		assert.ok(fs.lstatSync(dangling).isSymbolicLink())
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
+	}
+})
+
 test('mount with pruneStale repoints renamed role bots and removes stale links in one pass', () => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-links-repoint-'))
 	try {
 		const orcaRoot = path.join(root, '.orca')
 		const repoDir = path.join(orcaRoot, 'shared-sync')
 		fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true })
-		fs.mkdirSync(path.join(repoDir, 'bots', 'delta'), { recursive: true })
+		for (const role of ['alpha', 'gamma', 'delta']) fs.mkdirSync(path.join(repoDir, 'bots', role), { recursive: true })
 		// Folder used to host a gamma bot and now holds a delta bot.
 		const dir = writeBot(orcaRoot, 'bot-4', 'Delta reviewer@host-b')
 		makeLink(path.join(repoDir, 'bots', 'gamma'), path.join(dir, 'shared'))

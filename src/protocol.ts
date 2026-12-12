@@ -36,6 +36,11 @@ export type SyncOutcome =
 	| 'conflict_recovered'
 	| 'error'
 
+export type AvatarState = {
+	status: 'generated' | 'skipped' | 'invalid' | 'existing' | 'not-generated'
+	path: string
+}
+
 export type MountEntry = {
 	folder: string
 	/** Bot id from bot.json. */
@@ -49,6 +54,7 @@ export type MountEntry = {
 	hostFileOk?: boolean
 	/** A legacy `HOST.md` is still present. */
 	legacyHostFile?: boolean
+	avatar?: AvatarState
 	healthy: boolean
 	error?: string
 }
@@ -64,6 +70,7 @@ export type RosterRow = {
 	tone: 'ok' | 'warning' | 'pending'
 	/** Orca's internal bot folder, shown only in the folder details. */
 	folder?: string
+	avatar?: AvatarState
 	/** When the row's device last changed its manifest (epoch ms); null for this device. */
 	reportedAt?: number | null
 }

@@ -52,7 +52,8 @@ test('renders sync status, conflicts, and triggers sync.now cleanly', async () =
 						thisDevice: true,
 						words: ['本机', '共享已挂载', '.host 正常'],
 						tone: 'ok',
-						folder: 'bot'
+						folder: 'bot',
+						avatar: { status: 'generated', path: '/example/bot/avatar.png' }
 					},
 					{
 						device: 'host-c',
@@ -97,13 +98,13 @@ test('renders sync status, conflicts, and triggers sync.now cleanly', async () =
 	assert.ok(view.find({ label: 'host-c · Alpha assistant@host-c' }))
 	// Folder ids stay out of the rows unless asked for.
 	const row = (label: string): unknown => view.find({ label })?.props.description
-	assert.equal(row('host-a · Alpha - assistant'), '本机 · 共享已挂载 · .host 正常')
+	assert.equal(row('host-a · Alpha - assistant'), '本机 · 共享已挂载 · .host 正常 · 头像已生成')
 	assert.equal(row('host-c · Alpha assistant@host-c'), '尚未上报')
 	// A device without a bot of this role is a row with the device tag alone.
 	assert.equal(row('host-d'), '未配置')
 	assert.equal(view.find({ label: 'host-a · Alpha - assistant' })?.props.current, true)
 	await view.toggle({ label: 'Show folders' })
-	assert.equal(row('host-a · Alpha - assistant'), '本机 · 共享已挂载 · .host 正常 · 文件夹 bot')
+	assert.equal(row('host-a · Alpha - assistant'), '本机 · 共享已挂载 · .host 正常 · 头像已生成 · 文件夹 bot · /example/bot/avatar.png')
 	await view.toggle({ label: 'Show folders' })
 
 	await view.press({ text: 'Sync Now' })

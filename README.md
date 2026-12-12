@@ -4,15 +4,15 @@ An Orca plugin for people who run Orca bots on more than one computer. It keeps 
 
 It works on macOS, Linux and Windows.
 
-Current version: **0.0.3**. See the [release notes](RELEASE-NOTES.md) for optional Slack automation failover and its operating boundaries.
+Current version: **0.0.4**. See the [release notes](RELEASE-NOTES.md) for host identity migration and local avatar generation.
 
 ## How it works
 
 - **One shared repository.** You create a private Git repository. Each computer clones it to `~/.orca/shared-sync` (configurable) and syncs it in the background: fetch, rebase, push, every 5 minutes by default and whenever you press **Sync Now**.
 - **Roles.** Each bot belongs to a role, and a role is a folder in the repository: `bots/<role>/`. The plugin links each bot's folder to its role folder as `<bot folder>/shared` (a symlink, or a junction on Windows). Bots in the same role on different computers therefore read the same rules and write to the same log folder.
 - **Devices.** Each computer has a device tag (`hostTag`, the hostname by default). A bot belongs to the computer it runs on. Each computer writes the list of its own bots to `hosts/<hostTag>.json` in the repository, so every computer can show every device's bots. A bot that shows up in this Orca but runs on another computer (for example through a paired Orca) is never linked here.
-- **`.host`.** Every bot folder of a role gets a hidden `.host` file naming the device it runs on, so a bot can tell where it is.
-- **Writes stay separate.** Each computer writes only its own files: `bots/<role>/memory.<hostTag>.md`, dated logs `bots/<role>/log/YYYY-MM-DD-<hostTag>.md`, its manifest, and any root files you list in `rootLedgers`. That keeps rebases conflict-free in normal use.
+- **`.host`.** Local role bots can read `.host/identity.md` to tell which device they run on.
+- **Writes stay separate.** Computers sync their own memory, manifests and configured ledgers, dated logs, and the two shared PNG asset paths described below. Generated avatars stay local.
 
 ## Getting started
 
@@ -27,17 +27,17 @@ Repeat on each computer with the same `repoUrl` and a different `hostTag`.
 
 Sync commits use your git `user.name` and `user.email`. A computer without them commits as `<hostTag> <<hostTag>@bot-context-sync.invalid>`.
 
-**Existing installs are adopted.** When `repoUrl` is empty but `repoDir` already holds a clone, the clone's `origin` URL is used (read from `.git/config`; nothing is guessed). When `hostTag` is `auto` and `~/.orca/.host` (or a legacy `~/.orca/HOST.md`) already names a device, that tag is kept instead of the hostname. A computer that synced with an earlier version therefore keeps working after the update without new settings.
+**Existing installs are adopted.** When `repoUrl` is empty but `repoDir` already holds a clone, the clone's `origin` URL is used (read from `.git/config`; nothing is guessed). When `hostTag` is `auto` and `~/.orca/.host/identity.md` or an older identity file already names a device, that tag is kept instead of the hostname. A computer that synced with an earlier version therefore keeps working after the update without new settings.
 
 ## The panel
 
-The **Bot Sync** panel shows this device (read from `~/.orca/.host`), the last sync, conflicts, and then **Bots by Role**: one card per role, with one row per device in the order of the `devices` setting, then any other device that has reported. Each row shows the device tag, the bot's display name, and its status:
+The **Bot Sync** panel shows this device (read from `~/.orca/.host/identity.md` or an older identity file), the last sync, conflicts, and then **Bots by Role**: one card per role, with one row per device in the order of the `devices` setting, then any other device that has reported. Each row shows the device tag, the bot's display name, and its status:
 
 | Status | Meaning |
 | --- | --- |
 | `本机` | this device |
 | `共享已挂载` / `共享缺失` | the `shared` link is in place / missing |
-| `.host 正常` / `.host 缺失` | the `.host` file is in place / missing |
+| `.host 正常` / `.host 缺失` | the hidden host identity is readable / missing |
 | `HOST.md 待迁移` | a hand-edited legacy `HOST.md` is still there (see below) |
 | `待在本机创建` | this role targets the local device, but no matching local bot exists |
 | `待主人确认` | a **Deploy** proposal for this device waits for you to press Create bot (see below) |
@@ -87,7 +87,7 @@ Put an optional `fleet.json` at the root of the shared repository to configure a
 
 - `devices`: device tags in order, each with its name-suffix aliases (same as the `devices` setting). An array of tags also works.
 - `roles`: the same format as the `roles` setting.
-- `hosts`: per-device values, keyed by device tag: `rootLedgers`, `hostDescription`, `pullOnly`, `excludeBots`.
+- `hosts`: per-device values, keyed by device tag: `rootLedgers`, `hostDescription`, `pullOnly`, `excludeBots`, and an optional `logo` path (see below).
 
 Plugin settings override `fleet.json`: a setting that is set (non-empty) wins, and `pullOnly` is on when either the setting or the device's entry turns it on. A `fleet.json` that cannot be parsed is ignored and reported under Mount Warnings. The file is read from the local clone, so a change reaches each computer with its next sync.
 
@@ -123,7 +123,7 @@ Every configured role that has no bot on this device shows **Deploy to this devi
 
    Without a route, the role card shows that command; paste it into any bot's chat on this device, for example your secretary's. The secretary runs it from its own chat. The script passes the proposal to Orca's `orca bot create --offer` as plain arguments (no shell), so the declaration's text never becomes a command or an instruction to the secretary.
 3. Orca shows you a **Create bot** card in that chat. Nothing is created until you press Create bot; you can edit the card first. Keep the proposed name: if you change it, the bot is linked only when the new name still belongs to the role (see [`roles`](#roles) for how names map to roles).
-4. As soon as the bot exists, the plugin links `shared` (a junction on Windows, a symlink elsewhere) and writes `.host`, as for any local role bot, and the role card shows the new bot with its status. A notification says whether linking worked. If it failed (for example a real `shared` folder is already there), the bot is listed with `共享缺失` and the reason is under Mount Warnings; fix it and press **Repair Links**.
+4. As soon as the bot exists, the plugin links `shared` (a junction on Windows, a symlink elsewhere) and mounts `.host`, as for any local role bot, and the role card shows the new bot with its status. A notification says whether linking worked. If it failed (for example a real `shared` folder is already there), the bot is listed with `共享缺失` and the reason is under Mount Warnings; fix it and press **Repair Links**.
 
 While a proposal waits, the local row shows `待主人确认` and the card tells where it is: handed to the secretary, waiting for the command, card shown, or refused by Orca (for example because the name is taken). Pressing Deploy again sends nothing. Each command asks Orca at most once, whatever the outcome, even when two bots run it. **Resend offer** (or **Try again** after a refusal) makes a new proposal, and the older command then does nothing, unless a bot is already running it (as with Cancel below, that card may still appear); a proposal handed to the secretary is sent again only after two minutes. **Cancel** withdraws the proposal, so its command does nothing from then on. Orca cannot take back a card: one already shown stays in the chat until you dismiss it, and if a bot was already running the command, Orca may still show its card (Cancel says so). Nothing is created unless you press Create bot. A proposal is dropped when no bot of its role answered within a day, or when the role's declaration changes (its label, keywords or SOUL lines) so that the proposal no longer matches it; Deploy then proposes the current one.
 
@@ -145,8 +145,8 @@ All settings are optional except `repoUrl` on a new install.
 | --- | --- | --- |
 | `repoUrl` | empty | Shared Git repository. Empty: the origin of an existing clone in `repoDir`, otherwise the plugin stays idle. |
 | `repoDir` | `~/.orca/shared-sync` | Local clone. |
-| `hostTag` | `auto` | Device tag: lowercase letters, digits and `-`. `auto` keeps the tag recorded in `~/.orca/.host`, else uses the hostname. |
-| `hostDescription` | empty | One line written into `.host` after the device line, e.g. `GPU desktop, always on`. |
+| `hostTag` | `auto` | Device tag: lowercase letters, digits and `-`. `auto` keeps the tag recorded in the local host identity, else uses the hostname. |
+| `hostDescription` | empty | One line written into the generated `.host/identity.md` after the device tag. |
 | `devices` | empty | Ordered, comma-separated device tags shown as fixed rows under every role, e.g. `laptop, desktop`. An entry can list name-suffix aliases: `desktop=pc\|tower` reads a bot named `…@pc` as `desktop`. |
 | `roles` | empty | JSON describing roles (below). Empty: each bot is its own role. |
 | `intervalSeconds` | `300` | Background sync interval (30–3600). |
@@ -197,6 +197,7 @@ A sync stages files by explicit path, never `git add -A`, and commits only:
 - `bots/<role>/memory.<hostTag>.md`
 - `hosts/<hostTag>.json` (written only when this device's bots or their link state change)
 - the files listed in `rootLedgers`
+- regular, validated PNGs at `bots/<role>/avatar.png` and `hosts/logos/<name>.png` (no nested asset folders)
 
 Everything else (rules, skills, other devices' files) is pulled but never pushed by a regular sync. **Add Role** is the only one-shot exception for its explicit declaration and newly initialized skeleton files.
 
@@ -212,7 +213,7 @@ The plugin runs git with its own config file (`<repoDir>/../git-sync.gitconfig`)
 
 The plugin ships a dependency-free MCP server (`src/mcp-server.mjs`) with four tools:
 
-- `get_host_identity`: the device tag, the `.host` text, the repository folder, the role folders, pull-only mode, and the files this device may write.
+- `get_host_identity`: the device tag, the `.host/identity.md` text (or compatible older identity), the repository folder, the role folders, pull-only mode, and the files this device may write.
 - `read_role_context`: a role's `rules.md`, every device's `memory.<hostTag>.md`, and recent logs.
 - `append_role_log`: append a note to this device's log for today.
 - `update_host_memory`: append to or replace this device's memory file for a role.
@@ -233,9 +234,21 @@ orca bot tools add "node C:/Users/<you>/.orca/scripts/bot-context-sync/mcp-serve
 
 ## `.host` and legacy `HOST.md`
 
-`.host` starts with `当前设备：<hostTag>（<hostDescription>）` and `hostTag: <hostTag>`, followed by the files this device writes. Once a shared repository is set, the plugin writes `~/.orca/.host` and the `.host` of every role bot that runs on this device, linked or not, on start and after every sync, only when the text differs; on macOS and Linux the bot copies are symlinks to `~/.orca/.host`.
+`.host/identity.md` starts with `当前设备：<hostTag>（<hostDescription>）` and `hostTag: <hostTag>`, followed by the files this device writes. A valid new identity takes precedence over the old `.host` file and `HOST.md`. The plugin mounts the local `.host` directory into role bots using a directory symlink on macOS and Linux or a directory junction on Windows (no symlink privilege needed for junctions). User directories, hand-written bot files, and unrelated links stay in place. Old generated bot copies whose bytes differ from the host identity are kept as per-bot `.host/identity.md` files. If a bot copy names a different device, the reader uses the root identity and Bot Sync warns about the mismatch. Matching bot identities retain their own text.
 
-Earlier versions wrote a visible `HOST.md`. It is removed when it is generated text; a `HOST.md` you edited is kept, shown as `HOST.md 待迁移`, and listed under Mount Warnings. Neither file belongs in Git: add `.host` and `HOST.md` to `.gitignore` in any repository that contains bot folders.
+**Rolling upgrade:** update the plugin on each device independently, then Sync Now or Repair Links. The device's old `.host` file is moved byte-for-byte into `.host/identity.md`. A `.host.bot-context-sync-migration` backup is readable during the transition and the next pass completes an interrupted move; do not delete it until the identity is back. A conflict with an existing identity or unrelated backup stops migration without replacing either. If a bot link cannot be made, the root identity remains readable and the next pass retries. Older plugin binaries on the same device cannot read the new directory layout. Before a downgrade, back up the directory (including `logo.png`), restore `identity.md` as the old root `.host` regular file, and restore any bot link or file expected by that version. Do not recursively delete or move through a bot junction to do this.
+
+Earlier versions wrote a visible `HOST.md`. A generated one is removed only after a valid hidden identity for this device is available. A hand-edited file, a needed fallback, or a root file that still has bot links is kept and listed under Mount Warnings. Keep `.host`, `HOST.md`, migration backups and local avatar files out of any repository that contains bot profiles.
+
+### Local bot avatars
+
+1. Put a public base image in the shared clone at `bots/<role>/avatar.png`. For a badge, set a local `.host/logo.png` or point the shared `fleet.json` at a public asset, for example `{"hosts":{"host-demo":{"logo":"hosts/logos/host-demo.png"}}}`. Use the exact device tag as the `hosts` key. The plugin copies the registered badge only if the local logo is missing; it never refreshes that copy automatically. Replace it locally or remove it to copy the current registered version on the next sync. Absolute paths, traversal, symlinks and unsafe path components are rejected.
+2. Sync Now or Repair Links. The plugin writes a 512×512 PNG to the bot profile's `avatar.png`. Without a badge it fits the base image on a transparent canvas. PNG support: non-interlaced 8-bit RGBA, RGB, grayscale and grayscale+alpha, and 1/2/4/8-bit indexed color, including `tRNS`. Animated PNG, 16-bit samples and interlace are unsupported. Inputs are limited to 8 MiB each, 4,194,304 pixels and 4096 pixels per side. The plugin checks PNG checksums and bounds decompression. Bad assets leave any previous avatar in place and do not stop ordinary sync.
+3. The role card reports generated, skipped, invalid, existing, or not generated. Enable **Show folders** to see the local file path. Select the PNG manually using Orca's own avatar picker; the plugin does not change the avatar setting. It never changes `shared/avatar.png`.
+
+An avatar is managed only when its digest matches the plugin's local `.bot-context-sync-avatar.json` record. If you replace it by hand, the plugin will leave it alone; if you delete it and the inputs are valid, it is regenerated. Never add this state file, the bot profile's `avatar.png`, or any `.host` files to the shared clone. Only the two shared asset paths above sync automatically; use them for public artwork, not private photos or metadata. Sync checks the mode and PNG bytes in the outgoing Git commits, not just files on disk. Invalid assets or private identity files in unpublished history block the push, even if a later commit removed or fixed them. Ordinary deletions of shared assets are allowed. Conflicting shared PNG edits retain the local Git commit for manual resolution rather than writing a broken conflict image.
+
+Sync verifies at most 64 distinct PNG blobs and 32 MiB of PNG data per push, and up to 8 MiB of Git path records. For a large import, publish the shared repository before adding artwork and wait for each batch to sync before adding the next. If unpublished history already exceeds a limit, retrying the same history will not help. Keep the original clone and its local data as a backup. Start with a clean clone of the remote (or initialize the empty remote without artwork), then reapply the intended public changes as separate batches. Do not force-push or remove the original clone to recover.
 
 ## Stale links
 

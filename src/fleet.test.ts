@@ -181,7 +181,7 @@ test('worker adopts an existing clone and old .host, applies fleet.json, and syn
 			(status.roles ?? []).map((g) => g.role),
 			['alpha', 'beta']
 		)
-		assert.match(fs.readFileSync(path.join(orcaRoot, '.host'), 'utf8'), /^当前设备：host-b（Desktop, always on）\n/)
+		assert.match(fs.readFileSync(path.join(orcaRoot, '.host', 'identity.md'), 'utf8'), /^当前设备：host-b（Desktop, always on）\n/)
 		await worker.deactivate()
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
